@@ -1,0 +1,407 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" name="viewport"/>
+<title>TACTICAL_HUD // FPV-01</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&amp;family=Public+Sans:wght@400;600;700;800&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          colors: {
+            "primary": "#00F0FF",
+            "background-light": "#f5f8f8",
+            "background-dark": "#0f2223",
+          },
+          fontFamily: {
+            "display": ["Public Sans"]
+          },
+          borderRadius: {"DEFAULT": "0.125rem", "lg": "0.25rem", "xl": "0.5rem", "full": "0.75rem"},
+        },
+      },
+    }
+  </script>
+<style>
+    :root {
+      --hud-bg: #070B12;
+      --hud-cyan: #00F0FF;
+      --hud-crimson: #FF3B30;
+      --hud-amber: #FF9500;
+      --safe-left: max(1.25rem, env(safe-area-inset-left));
+      --safe-right: max(1.25rem, env(safe-area-inset-right));
+      --safe-bottom: max(1.25rem, env(safe-area-inset-bottom));
+      --safe-top: max(0.85rem, env(safe-area-inset-top));
+    }
+
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+      user-select: none;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: var(--hud-bg);
+      font-family: 'Public Sans', sans-serif;
+    }
+
+    .font-mono-tech {
+      font-family: 'JetBrains Mono', monospace;
+    }
+
+    /* Tactical Technical Grid */
+    .tactical-grid {
+      background-color: var(--hud-bg);
+      background-image:
+        linear-gradient(to right, rgba(0, 240, 255, 0.05) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(0, 240, 255, 0.05) 1px, transparent 1px),
+        radial-gradient(circle at 50% 50%, rgba(0, 240, 255, 0.07) 0%, transparent 65%);
+      background-size: 40px 40px, 40px 40px, 100% 100%;
+    }
+
+    /* Chamfered HUD Panel */
+    .hud-chamfer {
+      clip-path: polygon(
+        10px 0, calc(100% - 10px) 0,
+        100% 10px, 100% calc(100% - 10px),
+        calc(100% - 10px) 100%, 10px 100%,
+        0 calc(100% - 10px), 0 10px
+      );
+    }
+
+    .hud-glass {
+      background: rgba(10, 18, 28, 0.68);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border: 1px solid rgba(0, 240, 255, 0.28);
+      box-shadow: 0 0 20px rgba(0, 240, 255, 0.08), inset 0 0 12px rgba(0, 240, 255, 0.05);
+    }
+
+    /* Radar Sweep Animation */
+    @keyframes radar-spin {
+      from { transform: rotate(0deg); }
+      to { transform: rotate(360deg); }
+    }
+
+    @keyframes pulse-ring {
+      0%, 100% { opacity: 0.35; transform: scale(1); }
+      50% { opacity: 0.75; transform: scale(1.02); }
+    }
+
+    .radar-sweep {
+      background: conic-gradient(from 0deg, rgba(0, 240, 255, 0.32) 0deg, rgba(0, 240, 255, 0.0) 75deg, transparent 360deg);
+      animation: radar-spin 3.6s linear infinite;
+    }
+
+    .radar-pulse {
+      animation: pulse-ring 2.4s ease-in-out infinite;
+    }
+
+    /* Molten Crimson E-STOP */
+    .btn-estop {
+      background: rgba(255, 59, 48, 0.16);
+      border: 1px solid rgba(255, 59, 48, 0.85);
+      color: #FF3B30;
+      box-shadow: 0 0 16px rgba(255, 59, 48, 0.28), inset 0 0 8px rgba(255, 59, 48, 0.18);
+    }
+
+    .btn-estop:active, .btn-estop.estop-engaged {
+      background: #FF3B30;
+      color: #070B12;
+      box-shadow: 0 0 26px rgba(255, 59, 48, 0.75);
+    }
+
+    /* Tactical Amber Warning */
+    .text-amber-hud {
+      color: var(--hud-amber);
+    }
+
+    /* Safe-area HUD container */
+    .hud-safe-area {
+      padding-top: var(--safe-top);
+      padding-left: var(--safe-left);
+      padding-right: var(--safe-right);
+      padding-bottom: var(--safe-bottom);
+    }
+
+    /* Glowing Slider Thumb */
+    .slider-thumb-glow {
+      box-shadow: 0 0 16px rgba(0, 240, 255, 0.75), 0 0 4px rgba(255, 255, 255, 0.9);
+    }
+  </style>
+</head>
+<body class="font-display text-white antialiased">
+<!-- 1. FULL-BLEED BACKGROUND LAYER (MJPEG VIDEO / RADAR STANDBY) -->
+<div class="fixed inset-0 tactical-grid overflow-hidden pointer-events-none">
+<!-- Subtle Corner Crosshair Brackets -->
+<div class="absolute top-4 left-4 w-7 h-7 border-t-2 border-l-2 border-primary/40"></div>
+<div class="absolute top-4 right-4 w-7 h-7 border-t-2 border-r-2 border-primary/40"></div>
+<div class="absolute bottom-4 left-4 w-7 h-7 border-b-2 border-l-2 border-primary/40"></div>
+<div class="absolute bottom-4 right-4 w-7 h-7 border-b-2 border-r-2 border-primary/40"></div>
+<!-- Centered Animated Concentric Radar Sweep & Target Reticle -->
+<div class="absolute inset-0 flex items-center justify-center">
+<div class="relative w-64 h-64 sm:w-72 sm:h-72 flex items-center justify-center">
+<!-- Outer Concentric Rings -->
+<div class="absolute inset-0 rounded-full border border-primary/20 radar-pulse"></div>
+<div class="absolute inset-6 rounded-full border border-dashed border-primary/25"></div>
+<div class="absolute inset-12 rounded-full border border-primary/35"></div>
+<!-- Rotating Radar Sweep -->
+<div class="absolute inset-0 rounded-full radar-sweep"></div>
+<!-- Crosshair Axis Lines -->
+<div class="absolute inset-x-0 top-1/2 h-px bg-primary/20"></div>
+<div class="absolute inset-y-0 left-1/2 w-px bg-primary/20"></div>
+<!-- Center Status Badge -->
+<div class="relative z-10 flex flex-col items-center text-center px-4 py-2 rounded-lg bg-background-dark/80 border border-primary/35 backdrop-blur-sm">
+<div class="flex items-center gap-1.5 mb-0.5">
+<span class="w-2 h-2 rounded-full bg-primary animate-ping"></span>
+<span class="text-sm sm:text-base font-bold tracking-widest text-primary">等待图传信号</span>
+</div>
+<span class="font-mono-tech text-[10px] sm:text-xs tracking-wider text-primary/70">NO VIDEO SIGNAL · 192.168.4.1:81</span>
+</div>
+</div>
+</div>
+</div>
+<!-- FOREGROUND TACTICAL HUD OVERLAY -->
+<div class="relative z-20 w-full h-full hud-safe-area flex flex-col justify-between pointer-events-none">
+<!-- 2. TOP FLOATING MECHA HUD TELEMETRY BAR -->
+<header class="w-full flex items-center justify-between gap-2 pointer-events-auto">
+<!-- Left Telemetry Cluster -->
+<div class="hud-glass hud-chamfer px-3.5 py-2 flex items-center gap-3 sm:gap-4">
+<!-- Connection Dot + Wi-Fi Signal -->
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full bg-primary shadow-[0_0_8px_#00F0FF]"></span>
+<span class="material-symbols-outlined text-primary text-lg leading-none" data-icon="wifi">wifi</span>
+<span class="font-mono-tech text-xs font-semibold text-primary tracking-tight">-46 dBm</span>
+</div>
+<div class="h-4 w-px bg-primary/25"></div>
+<!-- Command Latency Badge -->
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-primary/80 text-base leading-none" data-icon="speed">speed</span>
+<span class="font-mono-tech text-xs font-semibold text-white">4 ms</span>
+</div>
+<div class="h-4 w-px bg-primary/25"></div>
+<!-- Battery Voltage Readout -->
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-amber-hud text-base leading-none" data-icon="battery_charging_full">battery_charging_full</span>
+<span class="font-mono-tech text-xs font-semibold text-amber-hud">--.-V</span>
+</div>
+</div>
+<!-- Right Action & Mode Cluster -->
+<div class="flex items-center gap-2 sm:gap-3">
+<!-- Headlight Toggle -->
+<button class="hud-glass hud-chamfer px-3 py-2 flex items-center gap-1.5 text-xs font-bold tracking-wider text-primary/80 hover:text-primary active:scale-95 transition-all" id="btn-headlight" type="button">
+<span class="material-symbols-outlined text-base leading-none" data-icon="flashlight_on">flashlight_on</span>
+<span id="headlight-label">车灯 OFF</span>
+</button>
+<!-- Dual-Mode Drive Selector Pill -->
+<button class="hud-glass hud-chamfer px-3 py-2 flex items-center gap-2 text-xs font-bold tracking-wider text-primary active:scale-95 transition-all" id="btn-drive-mode" type="button">
+<span class="w-1.5 h-1.5 rounded-full bg-primary"></span>
+<span id="drive-mode-label">50% 经济</span>
+<span class="text-primary/40">/</span>
+<span class="text-white/40">100% 狂暴</span>
+</button>
+<!-- Isolated High-Alert Emergency Stop -->
+<button class="btn-estop hud-chamfer px-3.5 py-2 flex items-center gap-1.5 text-xs font-extrabold tracking-widest active:scale-95 transition-all" id="btn-estop" type="button">
+<span class="material-symbols-outlined text-base leading-none" data-icon="emergency_home">emergency_home</span>
+<span>急停 STOP</span>
+</button>
+</div>
+</header>
+<!-- CENTER 50% VIEWPORT COMPLETELY OPEN FOR FPV FEED -->
+<div class="flex-1"></div>
+<!-- BOTTOM CONTROL ZONES (LEFT THROTTLE RAIL & RIGHT STEERING RAIL) -->
+<div class="w-full flex items-end justify-between pointer-events-none">
+<!-- 3. LEFT FLOATING CONTROL ZONE (THROTTLE RAIL) -->
+<div class="pointer-events-auto flex items-center gap-2.5 ml-1 sm:ml-2 mb-1">
+<!-- Vertical Frosted Slider Track -->
+<div class="relative w-14 h-48 sm:h-52 hud-glass rounded-xl flex flex-col items-center justify-between py-3 touch-none cursor-ns-resize" id="throttle-track">
+<!-- Scale Ticks -->
+<div class="w-full px-2 flex justify-between items-center text-[9px] font-mono-tech text-primary/70">
+<span>+100</span>
+<span class="w-2 h-px bg-primary/50"></span>
+</div>
+<div class="w-full px-2 flex justify-between items-center text-[9px] font-mono-tech text-primary/40">
+<span>+50</span>
+<span class="w-1.5 h-px bg-primary/30"></span>
+</div>
+<!-- Highlighted Center Detent (0) -->
+<div class="w-full px-1.5 flex justify-between items-center text-[10px] font-mono-tech font-bold text-primary">
+<span>0</span>
+<span class="w-full mx-1 h-px bg-primary/60"></span>
+</div>
+<div class="w-full px-2 flex justify-between items-center text-[9px] font-mono-tech text-primary/40">
+<span>-50</span>
+<span class="w-1.5 h-px bg-primary/30"></span>
+</div>
+<div class="w-full px-2 flex justify-between items-center text-[9px] font-mono-tech text-primary/70">
+<span>-100</span>
+<span class="w-2 h-px bg-primary/50"></span>
+</div>
+<!-- Glowing Thumb Handle -->
+<div class="absolute left-1/2 -translate-x-1/2 -translate-y-1/2 w-11 h-7 rounded-lg bg-primary/90 border border-white slider-thumb-glow flex items-center justify-center transition-transform duration-75" id="throttle-thumb" style="top: 50%;">
+<div class="w-5 h-0.5 bg-background-dark rounded-full"></div>
+</div>
+</div>
+<!-- Live Numeric Readout -->
+<div class="hud-glass hud-chamfer px-2.5 py-1.5 flex flex-col items-start">
+<span class="text-[9px] tracking-widest text-primary/60 font-bold">THROTTLE</span>
+<span class="font-mono-tech text-xs font-bold text-primary" id="throttle-readout">THR 0%</span>
+</div>
+</div>
+<!-- 4. RIGHT FLOATING CONTROL ZONE (STEERING RAIL) -->
+<div class="pointer-events-auto flex flex-col items-end gap-2 mr-1 sm:mr-2 mb-1">
+<!-- Live Numeric Readout -->
+<div class="hud-glass hud-chamfer px-2.5 py-1.5 flex items-center gap-2">
+<span class="text-[9px] tracking-widest text-primary/60 font-bold">STEERING</span>
+<span class="font-mono-tech text-xs font-bold text-primary" id="steering-readout">STR 0%</span>
+</div>
+<!-- Horizontal Frosted Slider Track -->
+<div class="relative w-52 sm:w-56 h-14 hud-glass rounded-xl flex items-center justify-between px-3 touch-none cursor-ew-resize" id="steering-track">
+<!-- Scale Ticks -->
+<div class="h-full py-2 flex flex-col justify-between items-center text-[9px] font-mono-tech text-primary/70">
+<span class="h-2 w-px bg-primary/50"></span>
+<span>-100 L</span>
+</div>
+<div class="h-full py-2 flex flex-col justify-between items-center text-[9px] font-mono-tech text-primary/40">
+<span class="h-1.5 w-px bg-primary/30"></span>
+<span>-50</span>
+</div>
+<!-- Highlighted Deadzone Marker (0) -->
+<div class="h-full py-1.5 flex flex-col justify-between items-center text-[10px] font-mono-tech font-bold text-primary">
+<span class="h-full my-0.5 w-px bg-primary/60"></span>
+<span>0</span>
+</div>
+<div class="h-full py-2 flex flex-col justify-between items-center text-[9px] font-mono-tech text-primary/40">
+<span class="h-1.5 w-px bg-primary/30"></span>
+<span>+50</span>
+</div>
+<div class="h-full py-2 flex flex-col justify-between items-center text-[9px] font-mono-tech text-primary/70">
+<span class="h-2 w-px bg-primary/50"></span>
+<span>+100 R</span>
+</div>
+<!-- Glowing Thumb Handle -->
+<div class="absolute top-1/2 -translate-x-1/2 -translate-y-1/2 w-7 h-11 rounded-lg bg-primary/90 border border-white slider-thumb-glow flex items-center justify-center transition-transform duration-75" id="steering-thumb" style="left: 50%;">
+<div class="w-0.5 h-5 bg-background-dark rounded-full"></div>
+</div>
+</div>
+</div>
+</div>
+</div>
+<script>
+    // Headlight Toggle
+    const btnHeadlight = document.getElementById('btn-headlight');
+    const headlightLabel = document.getElementById('headlight-label');
+    let headlightOn = false;
+    btnHeadlight.addEventListener('click', () => {
+      headlightOn = !headlightOn;
+      headlightLabel.textContent = headlightOn ? '车灯 ON' : '车灯 OFF';
+      btnHeadlight.classList.toggle('text-primary', headlightOn);
+      btnHeadlight.classList.toggle('text-primary/80', !headlightOn);
+    });
+
+    // Dual-Mode Drive Selector
+    const btnDriveMode = document.getElementById('btn-drive-mode');
+    let turboMode = false;
+    btnDriveMode.addEventListener('click', () => {
+      turboMode = !turboMode;
+      if (turboMode) {
+        btnDriveMode.innerHTML = '<span class="w-1.5 h-1.5 rounded-full bg-amber-hud"></span><span class="text-white/40">50% 经济</span><span class="text-primary/40">/</span><span class="text-amber-hud">100% 狂暴</span>';
+      } else {
+        btnDriveMode.innerHTML = '<span class="w-1.5 h-1.5 rounded-full bg-primary"></span><span class="text-primary">50% 经济</span><span class="text-primary/40">/</span><span class="text-white/40">100% 狂暴</span>';
+      }
+    });
+
+    // Emergency Stop Toggle
+    const btnEstop = document.getElementById('btn-estop');
+    btnEstop.addEventListener('click', () => {
+      btnEstop.classList.toggle('estop-engaged');
+      resetThrottle();
+      resetSteering();
+    });
+
+    // Vertical Throttle Slider
+    const throttleTrack = document.getElementById('throttle-track');
+    const throttleThumb = document.getElementById('throttle-thumb');
+    const throttleReadout = document.getElementById('throttle-readout');
+    let draggingThrottle = false;
+
+    function updateThrottle(clientY) {
+      const rect = throttleTrack.getBoundingClientRect();
+      const clampedY = Math.max(rect.top, Math.min(clientY, rect.bottom));
+      const ratio = (clampedY - rect.top) / rect.height;
+      const pct = Math.round((0.5 - ratio) * 200);
+      throttleThumb.style.top = `${ratio * 100}%`;
+      throttleReadout.textContent = `THR ${pct > 0 ? '+' : ''}${pct}%`;
+    }
+
+    function resetThrottle() {
+      throttleThumb.style.top = '50%';
+      throttleReadout.textContent = 'THR 0%';
+    }
+
+    throttleTrack.addEventListener('pointerdown', (e) => {
+      draggingThrottle = true;
+      throttleTrack.setPointerCapture(e.pointerId);
+      updateThrottle(e.clientY);
+    });
+    throttleTrack.addEventListener('pointermove', (e) => {
+      if (draggingThrottle) updateThrottle(e.clientY);
+    });
+    throttleTrack.addEventListener('pointerup', () => {
+      draggingThrottle = false;
+      resetThrottle();
+    });
+    throttleTrack.addEventListener('pointercancel', () => {
+      draggingThrottle = false;
+      resetThrottle();
+    });
+
+    // Horizontal Steering Slider
+    const steeringTrack = document.getElementById('steering-track');
+    const steeringThumb = document.getElementById('steering-thumb');
+    const steeringReadout = document.getElementById('steering-readout');
+    let draggingSteering = false;
+
+    function updateSteering(clientX) {
+      const rect = steeringTrack.getBoundingClientRect();
+      const clampedX = Math.max(rect.left, Math.min(clientX, rect.right));
+      const ratio = (clampedX - rect.left) / rect.width;
+      const pct = Math.round((ratio - 0.5) * 200);
+      steeringThumb.style.left = `${ratio * 100}%`;
+      steeringReadout.textContent = `STR ${pct > 0 ? '+' : ''}${pct}%`;
+    }
+
+    function resetSteering() {
+      steeringThumb.style.left = '50%';
+      steeringReadout.textContent = 'STR 0%';
+    }
+
+    steeringTrack.addEventListener('pointerdown', (e) => {
+      draggingSteering = true;
+      steeringTrack.setPointerCapture(e.pointerId);
+      updateSteering(e.clientX);
+    });
+    steeringTrack.addEventListener('pointermove', (e) => {
+      if (draggingSteering) updateSteering(e.clientX);
+    });
+    steeringTrack.addEventListener('pointerup', () => {
+      draggingSteering = false;
+      resetSteering();
+    });
+    steeringTrack.addEventListener('pointercancel', () => {
+      draggingSteering = false;
+      resetSteering();
+    });
+  </script>
+</body></html>
