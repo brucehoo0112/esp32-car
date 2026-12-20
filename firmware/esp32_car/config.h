@@ -32,7 +32,7 @@
 // 首控端 IP 绑定释放超时 (FW-L): 断联超过 1.5s 自动释放绑定，避免重连卡死
 #define UDP_CLIENT_BIND_TIMEOUT_MS 1500
 #define ARM_NEUTRAL_FRAMES         5       // 待命态需连续收到 5 帧真实回中指令才解锁 ARMED
-#define CONTROL_DEADZONE           8       // ±8% 中心死区 (仅固件侧唯一死区)
+#define CONTROL_DEADZONE           4       // ±4% 中心死区 (仅固件侧唯一死区)
 #define SERIAL_BAUD                115200
 
 // ======================== 2. 底盘机械与编码器参数 ========================
@@ -51,12 +51,13 @@
 #define DRV_UART_BAUD              115200
 #define DRV_MTEP_TIMEOUT_MS        500     // 超过 500ms 未收到驱动板 $MTEP 回包时自动重发 $upload:0,1,0#
 // ESP32 侧受控起转死区补偿（驱动板侧保持 $deadzone:0# 防止双重叠加越过安全上限）
-// 逐轮标定数组 (0=FL/M1, 1=FR/M2, 2=RL/M3, 3=RR/M4，依据实车狂暴+经济双段回归截距留 ~60 PWM 防蹿车余量)
+// 逐轮标定数组 (0=FL/M1, 1=FR/M2, 2=RL/M3, 3=RR/M4)
+// 第五轮调优：匹配第四轮稳态回归截距 {1239,1664,1596,1122}（适度抬高 FR 防原地旋转卡滞），配合 0.72*dz->dz 窄拐点软斜坡
 #define YAHBOOM_DEADZONE_PWM       1250
-#define YAHBOOM_DEADZONE_PWM_FL    1510
-#define YAHBOOM_DEADZONE_PWM_FR    1680
-#define YAHBOOM_DEADZONE_PWM_RL    1660
-#define YAHBOOM_DEADZONE_PWM_RR    1380
+#define YAHBOOM_DEADZONE_PWM_FL    1300
+#define YAHBOOM_DEADZONE_PWM_FR    1610
+#define YAHBOOM_DEADZONE_PWM_RL    1520
+#define YAHBOOM_DEADZONE_PWM_RR    1150
 
 // 轮序: 0=FL(M1 左前), 1=FR(M2 右前), 2=RL(M3 左后), 3=RR(M4 右后)
 // 装车极性校准（Stage 3 架空校准时，若某轮转向或编码器正负相反则改为 -1）

@@ -77,13 +77,13 @@ void main() {
   });
 
   group('ControlMath & CenterHapticDetector', () {
-    test('applyDeadzone zeroes within +-8 and smoothly remaps 9..100 to 1..100', () {
+    test('applyDeadzone zeroes within +-4 and smoothly remaps 5..100 to 1..100', () {
       expect(applyDeadzone(0), 0);
-      expect(applyDeadzone(8), 0);
-      expect(applyDeadzone(-8), 0);
-      expect(applyDeadzone(9), 1);
-      expect(applyDeadzone(-9), -1);
-      expect(applyDeadzone(54), 50);
+      expect(applyDeadzone(4), 0);
+      expect(applyDeadzone(-4), 0);
+      expect(applyDeadzone(5), 1);
+      expect(applyDeadzone(-5), -1);
+      expect(applyDeadzone(52), 50);
       expect(applyDeadzone(100), 100);
       expect(applyDeadzone(-100), -100);
     });

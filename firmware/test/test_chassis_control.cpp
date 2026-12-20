@@ -489,15 +489,15 @@ void test_yahboom_pwm_format_and_bench_lock() {
   yahboomFormatPwmCommand(w, dir, 0.68f, true, buf, sizeof(buf));
   EXPECT_TRUE(std::strcmp(buf, "$pwm:0,0,0,0#") == 0);
 
-  // 受控死区映射: deadzonePwm = 1200, pwmSafeLimit = 0.78f (maxPwm = 2808)
+  // 窄拐点软斜坡死区映射: deadzonePwm = 1200, dKnee = 0.045f, floor = 0.72*dz, pwmSafeLimit = 0.78f (maxPwm = 2808)
   WheelCommand wd[4];
   wd[0].mode = WHEEL_MODE_DRIVE_SLOW_DECAY; wd[0].dutyNorm = 0.01f;  // 静区归零
-  wd[1].mode = WHEEL_MODE_DRIVE_SLOW_DECAY; wd[1].dutyNorm = 0.20f;  // 映射至 1612 (跨过死区)
+  wd[1].mode = WHEEL_MODE_DRIVE_SLOW_DECAY; wd[1].dutyNorm = 0.20f;  // 1200 + (0.155/0.735)*1608 = 1539
   wd[2].mode = WHEEL_MODE_DRIVE_SLOW_DECAY; wd[2].dutyNorm = 0.90f;  // 限幅至 0.78 -> 2808
   wd[3].mode = WHEEL_MODE_BRAKE_SLOW_DECAY; wd[3].dutyNorm = 0.50f;  // 制动/滑行 -> 0
   int8_t dirDz[4] = {1, 1, -1, 1};
   yahboomFormatPwmCommand(wd, dirDz, 0.78f, false, buf, sizeof(buf), 1200);
-  EXPECT_TRUE(std::strcmp(buf, "$pwm:0,1612,-2808,0#") == 0);
+  EXPECT_TRUE(std::strcmp(buf, "$pwm:0,1539,-2808,0#") == 0);
 
   yahboomFormatPwmCommand(wd, dirDz, 0.78f, true, buf, sizeof(buf), 1200);
   EXPECT_TRUE(std::strcmp(buf, "$pwm:0,0,0,0#") == 0);
@@ -521,11 +521,11 @@ void test_yahboom_pwm_format_and_bench_lock() {
   const int32_t dzAll[4] = {1300, 1450, 1360, 1220};
   int32_t outPwm[4] = {};
   yahboomFormatPwmCommandPerWheel(wp, dirAll, 0.78f, false, buf, sizeof(buf), dzAll, outPwm);
-  // maxPwm=2808, frac=0.5: FL=1300+754=2054, FR=1450+679=2129, RL=1360+724=2084, RR=1220+794=2014
-  EXPECT_EQ(outPwm[0], 2054);
-  EXPECT_EQ(outPwm[1], 2129);
-  EXPECT_EQ(outPwm[2], 2084);
-  EXPECT_EQ(outPwm[3], 2014);
+  // maxPwm=2808, frac=(0.39-0.045)/(0.78-0.045)=0.345/0.735: FL=2008, FR=2087, RL=2040, RR=1965
+  EXPECT_EQ(outPwm[0], 2008);
+  EXPECT_EQ(outPwm[1], 2087);
+  EXPECT_EQ(outPwm[2], 2040);
+  EXPECT_EQ(outPwm[3], 1965);
   g_passed++;
 }
 
@@ -605,6 +605,59 @@ void test_hard_braking_no_polarity_false_alarm() {
   g_passed++;
 }
 
+void test_yahboom_soft_deadzone_ramp() {
+  const int8_t dirAll[4] = {1, 1, 1, 1};
+  const int32_t dzR5[4] = {1300, 1610, 1520, 1150};
+  int32_t outPwm[4] = {};
+  WheelCommand w[4];
+  char buf[64];
+
+  // 1. 刚过静区阈值时从 0.72*dz 基底附近平滑起步（既不卡死在低端无效区，也不直接硬跳到 dz）
+  for (int i = 0; i < 4; ++i) {
+    w[i].mode = WHEEL_MODE_DRIVE_SLOW_DECAY;
+    w[i].dutyNorm = 0.016f;
+  }
+  yahboomFormatPwmCommandPerWheel(w, dirAll, 0.78f, false, buf, sizeof(buf), dzR5, outPwm);
+  EXPECT_TRUE(outPwm[0] >= 936 && outPwm[0] <= 965);
+
+  // 2. 窄拐点 dKnee=0.045f 处严格等于逐轮死区
+  for (int i = 0; i < 4; ++i) w[i].dutyNorm = 0.045f;
+  yahboomFormatPwmCommandPerWheel(w, dirAll, 0.78f, false, buf, sizeof(buf), dzR5, outPwm);
+  EXPECT_EQ(outPwm[0], 1300);
+  EXPECT_EQ(outPwm[1], 1610);
+  EXPECT_EQ(outPwm[2], 1520);
+  EXPECT_EQ(outPwm[3], 1150);
+
+  // 3. 全程严格单调递增并在 limit=0.78f 处到达 maxPwm=2808
+  const float duties[] = {0.015f, 0.02f, 0.03f, 0.045f, 0.08f, 0.12f, 0.35f, 0.78f};
+  int32_t prev = -1;
+  for (float d : duties) {
+    for (int i = 0; i < 4; ++i) w[i].dutyNorm = d;
+    yahboomFormatPwmCommandPerWheel(w, dirAll, 0.78f, false, buf, sizeof(buf), dzR5, outPwm);
+    EXPECT_TRUE(outPwm[0] > prev);
+    prev = outPwm[0];
+  }
+  EXPECT_EQ(outPwm[0], 2808);
+
+  // 4. 正负反对称
+  const float symDuties[] = {0.03f, 0.20f};
+  for (float d : symDuties) {
+    int32_t posPwm[4] = {}, negPwm[4] = {};
+    for (int i = 0; i < 4; ++i) w[i].dutyNorm = d;
+    yahboomFormatPwmCommandPerWheel(w, dirAll, 0.78f, false, buf, sizeof(buf), dzR5, posPwm);
+    for (int i = 0; i < 4; ++i) w[i].dutyNorm = -d;
+    yahboomFormatPwmCommandPerWheel(w, dirAll, 0.78f, false, buf, sizeof(buf), dzR5, negPwm);
+    for (int i = 0; i < 4; ++i) EXPECT_EQ(negPwm[i], -posPwm[i]);
+  }
+
+  // 5. 极小 limit 退化边界不除零、不越界
+  for (int i = 0; i < 4; ++i) w[i].dutyNorm = 0.02f;
+  yahboomFormatPwmCommandPerWheel(w, dirAll, 0.02f, false, buf, sizeof(buf), dzR5, outPwm);
+  const int32_t maxSmall = 72;  // round(0.02 * 3600)
+  for (int i = 0; i < 4; ++i) EXPECT_TRUE(outPwm[i] >= 0 && outPwm[i] <= maxSmall);
+  g_passed++;
+}
+
 }  // namespace
 
 int main() {
@@ -621,6 +674,7 @@ int main() {
   test_yahboom_pwm_format_and_bench_lock();
   test_yahboom_mtep_stream_parser();
   test_hard_braking_no_polarity_false_alarm();
+  test_yahboom_soft_deadzone_ramp();
 
   std::printf("ChassisControl host tests: %d passed, %d failed\n", g_passed, g_failed);
   return (g_failed == 0) ? 0 : 1;

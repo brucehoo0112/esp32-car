@@ -78,11 +78,29 @@ int yahboomFormatPwmCommandPerWheel(const WheelCommand wheel[4],
         float d = clampFloat(wheel[i].dutyNorm, -limit, limit) * (float)dirSign[i];
         int32_t rawScaled = (int32_t)std::lround(d * (float)YAHBOOM_PWM_MAX);
         // 与原 10-bit pwm < 16 (~1.56%) 静区阈值对齐
-        if (std::abs(rawScaled) < 56) {
+        if (std::abs(rawScaled) < YAHBOOM_ZERO_RAW_THRESHOLD) {
           pwm[i] = 0;
         } else if (dz > 0) {
-          float frac = clampFloat(std::fabs(d) / limit, 0.0f, 1.0f);
-          int32_t mag = clampI32(dz + (int32_t)std::lround(frac * (float)(maxPwm - dz)), dz, maxPwm);
+          const float absD  = std::fabs(d);
+          const float dZero = (float)YAHBOOM_ZERO_RAW_THRESHOLD / (float)YAHBOOM_PWM_MAX;
+          const float dKnee = (YAHBOOM_DEADZONE_KNEE_DUTY < limit * 0.5f)
+                                  ? YAHBOOM_DEADZONE_KNEE_DUTY
+                                  : (limit * 0.5f);
+          const int32_t dzFloor =
+              clampI32((int32_t)std::lround((float)dz * YAHBOOM_DEADZONE_FLOOR_RATIO), 0, dz);
+          int32_t mag = 0;
+          if (dKnee > dZero && limit > dKnee) {
+            if (absD < dKnee) {
+              float t = clampFloat((absD - dZero) / (dKnee - dZero), 0.0f, 1.0f);
+              mag = clampI32(dzFloor + (int32_t)std::lround(t * (float)(dz - dzFloor)), dzFloor, dz);
+            } else {
+              float frac = clampFloat((absD - dKnee) / (limit - dKnee), 0.0f, 1.0f);
+              mag = clampI32(dz + (int32_t)std::lround(frac * (float)(maxPwm - dz)), dz, maxPwm);
+            }
+          } else {
+            float frac = (limit > 0.0f) ? clampFloat(absD / limit, 0.0f, 1.0f) : 0.0f;
+            mag = clampI32((int32_t)std::lround(frac * (float)maxPwm), 0, maxPwm);
+          }
           pwm[i] = (d >= 0.0f) ? mag : -mag;
         } else {
           pwm[i] = clampI32(rawScaled, -maxPwm, maxPwm);

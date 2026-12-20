@@ -4,6 +4,9 @@
 #include "chassis_control.h"
 
 static constexpr int32_t YAHBOOM_PWM_MAX = 3600;
+static constexpr int32_t YAHBOOM_ZERO_RAW_THRESHOLD = 56;     // ~1.56% 静区归零阈值 (与原 10-bit pwm < 16 对齐)
+static constexpr float YAHBOOM_DEADZONE_KNEE_DUTY   = 0.045f; // 窄软斜坡拐点占空比: dZero..dKnee 线性过渡 dzFloor->dz
+static constexpr float YAHBOOM_DEADZONE_FLOOR_RATIO = 0.72f;  // 软斜坡起转基底比例 (0.72*dz 避开低端无效静摩擦区)
 
 // 格式化四路 PWM 控制帧: "$pwm:M1,M2,M3,M4#" (benchMode=true 时物理锁死输出为 0)
 int yahboomFormatPwmCommand(const WheelCommand wheel[4],

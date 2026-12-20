@@ -1,6 +1,6 @@
 /// 平滑线性重映射死区（仅用于 UI 读数显示滤波；实际控制死区由固件唯一执行，避免双重死区叠加）：
 /// [-deadzone, +deadzone] 内归零，超出后从 ±1..±100 连续线性展开。
-int applyDeadzone(int value, {int deadzone = 8}) {
+int applyDeadzone(int value, {int deadzone = 4}) {
   final clamped = value.clamp(-100, 100);
   final absV = clamped.abs();
   if (absV <= deadzone) return 0;
