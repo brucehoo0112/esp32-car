@@ -13,6 +13,7 @@ class MechHudBar extends StatefulWidget {
     required this.onToggleLight,
     required this.onToggleDriveMode,
     required this.onEmergencyStop,
+    required this.onFaultReset,
   });
 
   final CarTelemetry telemetry;
@@ -21,6 +22,7 @@ class MechHudBar extends StatefulWidget {
   final VoidCallback onToggleLight;
   final VoidCallback onToggleDriveMode;
   final VoidCallback onEmergencyStop;
+  final VoidCallback onFaultReset;
 
   @override
   State<MechHudBar> createState() => _MechHudBarState();
@@ -34,9 +36,7 @@ class _MechHudBarState extends State<MechHudBar> {
     setState(() => _estopFlash = true);
     widget.onEmergencyStop();
     Future<void>.delayed(const Duration(milliseconds: 280), () {
-      if (mounted) {
-        setState(() => _estopFlash = false);
-      }
+      if (mounted) setState(() => _estopFlash = false);
     });
   }
 
@@ -60,78 +60,152 @@ class _MechHudBarState extends State<MechHudBar> {
     }
 
     final latencyText = t.isOnline ? '${t.latencyMs} ms' : '-- ms';
+    final voltColor = (t.fault == MotorFaultCode.lowVoltage ||
+            t.fault == MotorFaultCode.vbatSensorOrNoPower ||
+            t.isLowBatteryWarn)
+        ? HudTheme.crimson
+        : HudTheme.amber;
+    final faultActionText = t.isEstopLocked
+        ? '${t.fault.label} · 点击解除'
+        : '${t.fault.label} · 点击复位';
 
     return Row(
       mainAxisAlignment: MainAxisAlignment.spaceBetween,
       children: <Widget>[
-        // 左侧遥测切角玻璃条
         Flexible(
           child: FittedBox(
             fit: BoxFit.scaleDown,
             alignment: Alignment.centerLeft,
-            child: ChamferGlassPanel(
-              padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  Container(
-                    width: 8,
-                    height: 8,
-                    decoration: BoxDecoration(
-                      color: connColor,
-                      shape: BoxShape.circle,
-                      boxShadow: HudTheme.glow(connColor, blur: 8, alpha: 0.9),
-                    ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                ChamferGlassPanel(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Container(
+                        width: 8,
+                        height: 8,
+                        decoration: BoxDecoration(
+                          color: connColor,
+                          shape: BoxShape.circle,
+                          boxShadow:
+                              HudTheme.glow(connColor, blur: 8, alpha: 0.9),
+                        ),
+                      ),
+                      const SizedBox(width: 7),
+                      Icon(Icons.wifi, size: 16, color: connColor),
+                      const SizedBox(width: 5),
+                      Text(
+                        rssiText,
+                        style: HudTheme.monoBase.copyWith(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                          color: connColor,
+                        ),
+                      ),
+                      _divider(),
+                      Icon(
+                        Icons.speed,
+                        size: 15,
+                        color: HudTheme.cyan.withValues(alpha: 0.8),
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        latencyText,
+                        style: HudTheme.monoBase.copyWith(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                          color: Colors.white,
+                        ),
+                      ),
+                      _divider(),
+                      Icon(
+                        Icons.battery_charging_full,
+                        size: 15,
+                        color: voltColor,
+                      ),
+                      const SizedBox(width: 3),
+                      Text(
+                        t.formattedVoltage,
+                        style: HudTheme.monoBase.copyWith(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                          color: voltColor,
+                        ),
+                      ),
+                    ],
                   ),
-                  const SizedBox(width: 7),
-                  Icon(Icons.wifi, size: 16, color: connColor),
-                  const SizedBox(width: 5),
-                  Text(
-                    rssiText,
-                    style: HudTheme.monoBase.copyWith(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w600,
-                      color: connColor,
-                    ),
-                  ),
-                  _divider(),
-                  Icon(
-                    Icons.speed,
-                    size: 15,
-                    color: HudTheme.cyan.withValues(alpha: 0.8),
-                  ),
-                  const SizedBox(width: 4),
-                  Text(
-                    latencyText,
-                    style: HudTheme.monoBase.copyWith(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w600,
-                      color: Colors.white,
-                    ),
-                  ),
-                  _divider(),
-                  const Icon(
-                    Icons.battery_charging_full,
-                    size: 15,
-                    color: HudTheme.amber,
-                  ),
-                  const SizedBox(width: 3),
-                  Text(
-                    t.formattedVoltage,
-                    style: HudTheme.monoBase.copyWith(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w600,
-                      color: HudTheme.amber,
+                ),
+                if (t.hasFault) ...<Widget>[
+                  const SizedBox(width: 8),
+                  GestureDetector(
+                    onTap: () {
+                      HapticFeedback.mediumImpact();
+                      widget.onFaultReset();
+                    },
+                    child: ChamferGlassPanel(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 7,
+                      ),
+                      backgroundColor:
+                          HudTheme.crimson.withValues(alpha: 0.28),
+                      borderColor: HudTheme.crimson,
+                      glowColor: HudTheme.crimson,
+                      glowAlpha: 0.45,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          const Icon(
+                            Icons.warning_amber_rounded,
+                            size: 15,
+                            color: Colors.white,
+                          ),
+                          const SizedBox(width: 5),
+                          Text(
+                            faultActionText,
+                            style: const TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w800,
+                              color: Colors.white,
+                              letterSpacing: 0.5,
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 ],
-              ),
+                if (t.isBenchMode) ...<Widget>[
+                  const SizedBox(width: 8),
+                  ChamferGlassPanel(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 9,
+                      vertical: 7,
+                    ),
+                    backgroundColor: HudTheme.amber.withValues(alpha: 0.16),
+                    borderColor: HudTheme.amber.withValues(alpha: 0.8),
+                    glowColor: HudTheme.amber,
+                    glowAlpha: 0.25,
+                    child: Text(
+                      'BENCH',
+                      style: HudTheme.monoBase.copyWith(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: 1.1,
+                        color: HudTheme.amber,
+                      ),
+                    ),
+                  ),
+                ],
+              ],
             ),
           ),
         ),
         const SizedBox(width: 8),
-
-        // 右侧动作与模式控制簇
         Flexible(
           child: FittedBox(
             fit: BoxFit.scaleDown,
@@ -139,14 +213,16 @@ class _MechHudBarState extends State<MechHudBar> {
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: <Widget>[
-                // 车灯开关
                 GestureDetector(
                   onTap: () {
                     HapticFeedback.selectionClick();
                     widget.onToggleLight();
                   },
                   child: ChamferGlassPanel(
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 7,
+                    ),
                     backgroundColor: widget.lightOn
                         ? HudTheme.cyan.withValues(alpha: 0.22)
                         : HudTheme.glassBg,
@@ -183,15 +259,16 @@ class _MechHudBarState extends State<MechHudBar> {
                   ),
                 ),
                 const SizedBox(width: 8),
-
-                // 动力模式双态切换：50% 经济 / 100% 狂暴
                 GestureDetector(
                   onTap: () {
                     HapticFeedback.mediumImpact();
                     widget.onToggleDriveMode();
                   },
                   child: ChamferGlassPanel(
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 7,
+                    ),
                     backgroundColor: isTurbo
                         ? HudTheme.amber.withValues(alpha: 0.16)
                         : HudTheme.glassBg,
@@ -249,12 +326,13 @@ class _MechHudBarState extends State<MechHudBar> {
                   ),
                 ),
                 const SizedBox(width: 8),
-
-                // 急停 STOP
                 GestureDetector(
                   onTapDown: (_) => _handleEstopTap(),
                   child: ChamferGlassPanel(
-                    padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 11,
+                      vertical: 7,
+                    ),
                     backgroundColor: _estopFlash
                         ? HudTheme.crimson
                         : HudTheme.crimson.withValues(alpha: 0.16),

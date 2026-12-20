@@ -1,0 +1,365 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" name="viewport"/>
+<title>TACTICAL_HUD // FPV-01 - 4WD Mecanum Rover Cockpit</title>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<link href="https://fonts.googleapis.com/css2?family=Public+Sans:wght@400;500;600;700;800&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          colors: {
+            "primary": "#00F0FF",
+            "background-light": "#f5f8f8",
+            "background-dark": "#0f2223",
+          },
+          fontFamily: {
+            "display": ["Public Sans", "sans-serif"],
+            "mono": ["JetBrains Mono", "monospace"]
+          },
+          borderRadius: {"DEFAULT": "0.125rem", "lg": "0.25rem", "xl": "0.5rem", "full": "0.75rem"},
+        },
+      },
+    }
+  </script>
+<style>
+    :root {
+      --obsidian: #070B12;
+      --cyan: #00F0FF;
+      --crimson: #FF3B30;
+      --amber: #FF9500;
+    }
+
+    body {
+      background-color: var(--obsidian);
+      font-family: 'Public Sans', sans-serif;
+      overscroll-behavior: none;
+      touch-action: none;
+    }
+
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 500, 'GRAD' 0, 'opsz' 20;
+    }
+
+    /* Chamfered tactical corners */
+    .chamfer {
+      clip-path: polygon(
+        8px 0%, calc(100% - 8px) 0%,
+        100% 8px, 100% calc(100% - 8px),
+        calc(100% - 8px) 100%, 8px 100%,
+        0% calc(100% - 8px), 0% 8px
+      );
+    }
+
+    .chamfer-sm {
+      clip-path: polygon(
+        5px 0%, calc(100% - 5px) 0%,
+        100% 5px, 100% calc(100% - 5px),
+        calc(100% - 5px) 100%, 5px 100%,
+        0% calc(100% - 5px), 0% 5px
+      );
+    }
+
+    /* Tactical grid background */
+    .tactical-grid {
+      background-image:
+        linear-gradient(to right, rgba(0, 240, 255, 0.05) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(0, 240, 255, 0.05) 1px, transparent 1px);
+      background-size: 40px 40px;
+    }
+
+    /* Radar sweep animation */
+    @keyframes radar-sweep {
+      from { transform: rotate(0deg); }
+      to { transform: rotate(360deg); }
+    }
+
+    .radar-sweep-cone {
+      background: conic-gradient(
+        from 0deg,
+        rgba(0, 240, 255, 0.22) 0deg,
+        rgba(0, 240, 255, 0.04) 45deg,
+        transparent 70deg,
+        transparent 360deg
+      );
+      animation: radar-sweep 4.5s linear infinite;
+    }
+
+    @keyframes pulse-glow {
+      0%, 100% { opacity: 1; box-shadow: 0 0 10px rgba(255, 59, 48, 0.55); }
+      50% { opacity: 0.75; box-shadow: 0 0 18px rgba(255, 59, 48, 0.85); }
+    }
+
+    .crimson-pulse {
+      animation: pulse-glow 1.8s ease-in-out infinite;
+    }
+  </style>
+</head>
+<body class="h-screen w-screen overflow-hidden select-none text-white relative">
+<!-- 2. CENTER BACKGROUND VIEWPORT: Tactical Radar Standby Canvas -->
+<main class="absolute inset-0 w-full h-full bg-[#070B12] tactical-grid flex items-center justify-center overflow-hidden">
+<!-- Subtle radial vignette -->
+<div class="absolute inset-0 pointer-events-none bg-[radial-gradient(circle_at_center,transparent_25%,rgba(7,11,18,0.85)_85%)]"></div>
+<!-- Concentric Range Rings & Rotating Radar Sweep -->
+<div class="relative flex items-center justify-center w-[min(78vh,78vw)] h-[min(78vh,78vw)] pointer-events-none">
+<!-- Outer ring -->
+<div class="absolute inset-0 rounded-full border border-primary/15"></div>
+<!-- Mid ring -->
+<div class="absolute inset-[18%] rounded-full border border-primary/20 border-dashed"></div>
+<!-- Inner ring -->
+<div class="absolute inset-[36%] rounded-full border border-primary/25"></div>
+<!-- Rotating Radar Sweep Arc -->
+<div class="absolute inset-0 rounded-full radar-sweep-cone"></div>
+<!-- Axis lines -->
+<div class="absolute inset-x-0 top-1/2 h-px bg-primary/15"></div>
+<div class="absolute inset-y-0 left-1/2 w-px bg-primary/15"></div>
+<!-- Center Crosshair Reticle -->
+<div class="relative z-10 flex flex-col items-center justify-center gap-2">
+<div class="relative w-14 h-14 flex items-center justify-center">
+<span class="absolute top-0 left-0 w-3 h-3 border-t-2 border-l-2 border-primary/80"></span>
+<span class="absolute top-0 right-0 w-3 h-3 border-t-2 border-r-2 border-primary/80"></span>
+<span class="absolute bottom-0 left-0 w-3 h-3 border-b-2 border-l-2 border-primary/80"></span>
+<span class="absolute bottom-0 right-0 w-3 h-3 border-b-2 border-r-2 border-primary/80"></span>
+<div class="w-1.5 h-1.5 rounded-full bg-primary shadow-[0_0_8px_#00F0FF]"></div>
+</div>
+<div class="px-3 py-1 bg-[#070B12]/80 border border-primary/30 backdrop-blur-sm chamfer-sm">
+<span class="font-mono text-xs tracking-[0.2em] text-primary/90">等待图传信号</span>
+</div>
+</div>
+</div>
+</main>
+<!-- 1. TOP STATUS & SAFETY BAR (Single horizontal row, edge-to-edge) -->
+<header class="fixed top-2.5 inset-x-3 z-40 flex items-center justify-between gap-2 pointer-events-none">
+<!-- Left Cluster: Telemetry Capsule + Fault/E-Stop Lock + BENCH Badge -->
+<div class="flex items-center gap-2 pointer-events-auto min-w-0">
+<!-- Chamfered Translucent Telemetry Capsule -->
+<div class="chamfer bg-[#0B121E]/80 backdrop-blur-md border border-primary/40 px-3 py-1.5 flex items-center gap-3 shadow-[0_0_14px_rgba(0,240,255,0.12)]">
+<div class="flex items-center gap-1.5">
+<span class="w-2 h-2 rounded-full bg-primary shadow-[0_0_8px_#00F0FF] animate-pulse"></span>
+<span class="font-mono text-[11px] font-semibold tracking-wider text-primary hidden sm:inline">FPV-01</span>
+</div>
+<div class="h-3.5 w-px bg-primary/25"></div>
+<div class="flex items-center gap-1 text-primary/90 font-mono text-xs">
+<span class="material-symbols-outlined text-[15px] text-primary">wifi</span>
+<span>-46 dBm</span>
+</div>
+<div class="flex items-center gap-1 text-primary/90 font-mono text-xs">
+<span class="material-symbols-outlined text-[15px] text-primary">speed</span>
+<span>12 ms</span>
+</div>
+<div class="flex items-center gap-1 text-primary/90 font-mono text-xs">
+<span class="material-symbols-outlined text-[15px] text-primary">battery_charging_full</span>
+<span>11.84V</span>
+</div>
+</div>
+<!-- Interactive Crimson Fault / E-Stop Lock Capsule -->
+<button class="chamfer bg-[#FF3B30]/15 hover:bg-[#FF3B30]/25 backdrop-blur-md border border-[#FF3B30]/80 px-3 py-1.5 flex items-center gap-1.5 text-[#FF3B30] crimson-pulse active:scale-95 transition-all cursor-pointer" id="estop-lock-btn" type="button">
+<span class="material-symbols-outlined text-[16px]" style="font-variation-settings: 'FILL' 1;">warning</span>
+<span class="font-display text-xs font-bold tracking-wide whitespace-nowrap" id="estop-lock-label">急停已锁定 · 点击解除</span>
+</button>
+<!-- Compact Amber Warning Badge -->
+<div class="chamfer-sm bg-[#FF9500]/15 border border-[#FF9500]/70 px-2 py-1 flex items-center">
+<span class="font-mono text-[11px] font-bold tracking-widest text-[#FF9500]">BENCH</span>
+</div>
+</div>
+<!-- Right Cluster: Three Chamfered Action Pills -->
+<div class="flex items-center gap-2 pointer-events-auto shrink-0">
+<!-- Headlight Toggle -->
+<button class="chamfer bg-[#0B121E]/80 hover:bg-primary/15 backdrop-blur-md border border-primary/40 px-3 py-1.5 flex items-center gap-1.5 text-white/85 active:scale-95 transition-all cursor-pointer" id="headlight-btn" type="button">
+<span class="material-symbols-outlined text-[16px] text-primary/80" id="headlight-icon">flashlight_on</span>
+<span class="font-display text-xs font-semibold tracking-wide whitespace-nowrap" id="headlight-label">车灯 OFF</span>
+</button>
+<!-- Dual-label Drive Mode Switch -->
+<button class="chamfer bg-[#0B121E]/80 hover:bg-primary/15 backdrop-blur-md border border-primary/40 px-3 py-1.5 flex items-center gap-1.5 active:scale-95 transition-all cursor-pointer" id="drive-mode-btn" type="button">
+<span class="font-display text-xs font-bold text-primary" id="mode-eco">50% 经济</span>
+<span class="text-white/35 text-xs">/</span>
+<span class="font-display text-xs font-semibold text-white/50" id="mode-turbo">100% 狂暴</span>
+</button>
+<!-- Crimson Emergency Stop Button -->
+<button class="chamfer bg-[#FF3B30] hover:bg-[#FF3B30]/90 border border-[#FF3B30] px-3.5 py-1.5 flex items-center gap-1.5 text-white shadow-[0_0_15px_rgba(255,59,48,0.45)] active:scale-95 transition-all cursor-pointer" id="estop-btn" type="button">
+<span class="font-display text-xs font-extrabold tracking-wider whitespace-nowrap">急停 STOP</span>
+</button>
+</div>
+</header>
+<!-- 3. BOTTOM LEFT CONTROL AREA: 2D Omnidirectional Joystick Module -->
+<section class="fixed bottom-4 left-4 z-30 flex flex-col items-start gap-2">
+<!-- Top Readout Capsule -->
+<div class="chamfer-sm bg-[#0B121E]/85 backdrop-blur-md border border-primary/40 px-3 py-1 shadow-[0_0_12px_rgba(0,240,255,0.1)]">
+<span class="font-mono text-[11px] font-semibold tracking-wider text-primary" id="omni-readout">OMNI  THR +0%  STF +0%</span>
+</div>
+<!-- Chamfered Square Glass Joystick Pad -->
+<div class="chamfer relative w-40 h-40 sm:w-44 sm:h-44 bg-[#0B121E]/65 backdrop-blur-md border border-primary/45 shadow-[inset_0_0_24px_rgba(0,240,255,0.08)] flex items-center justify-center touch-none cursor-crosshair" id="joystick-pad">
+<!-- Concentric Rings -->
+<div class="absolute inset-3 rounded-full border border-primary/20 pointer-events-none"></div>
+<div class="absolute inset-9 rounded-full border border-primary/30 border-dashed pointer-events-none"></div>
+<!-- Horizontal / Vertical Crosshairs -->
+<div class="absolute inset-x-3 top-1/2 h-px bg-primary/25 pointer-events-none"></div>
+<div class="absolute inset-y-3 left-1/2 w-px bg-primary/25 pointer-events-none"></div>
+<!-- 45-degree Diagonal Crosshairs -->
+<div class="absolute inset-x-5 top-1/2 h-px bg-primary/15 rotate-45 pointer-events-none"></div>
+<div class="absolute inset-x-5 top-1/2 h-px bg-primary/15 -rotate-45 pointer-events-none"></div>
+<!-- Glowing Cyan Draggable Thumb Puck -->
+<div class="relative w-12 h-12 rounded-full bg-primary/25 border-2 border-primary shadow-[0_0_18px_rgba(0,240,255,0.65)] flex items-center justify-center pointer-events-none transition-transform duration-75" id="joystick-puck">
+<div class="w-3.5 h-3.5 rounded-full bg-primary shadow-[0_0_8px_#00F0FF]"></div>
+</div>
+</div>
+</section>
+<!-- 4. BOTTOM RIGHT CONTROL AREA: Macro Orbit Buttons + Steering Slider -->
+<section class="fixed bottom-4 right-4 z-30 flex flex-col items-end gap-2.5 w-64 sm:w-72">
+<!-- Two Side-by-Side Holdable Chamfered Macro Buttons -->
+<div class="grid grid-cols-2 gap-2.5 w-full">
+<button class="chamfer bg-[#0B121E]/80 hover:bg-primary/20 active:bg-primary/30 backdrop-blur-md border border-primary/45 py-2.5 px-3 flex items-center justify-center text-primary font-display text-xs font-bold tracking-wider shadow-[0_0_12px_rgba(0,240,255,0.1)] active:scale-95 transition-all cursor-pointer" id="orbit-left-btn" type="button">
+        ↺ 左环绕
+      </button>
+<button class="chamfer bg-[#0B121E]/80 hover:bg-primary/20 active:bg-primary/30 backdrop-blur-md border border-primary/45 py-2.5 px-3 flex items-center justify-center text-primary font-display text-xs font-bold tracking-wider shadow-[0_0_12px_rgba(0,240,255,0.1)] active:scale-95 transition-all cursor-pointer" id="orbit-right-btn" type="button">
+        右环绕 ↻
+      </button>
+</div>
+<!-- Wide Horizontal Chamfered Steering Slider Bar -->
+<div class="chamfer relative w-full h-12 bg-[#0B121E]/80 backdrop-blur-md border border-primary/45 shadow-[inset_0_0_18px_rgba(0,240,255,0.08)] flex items-center justify-center px-4 touch-none cursor-ew-resize" id="steering-track">
+<!-- Center tick mark -->
+<div class="absolute top-1.5 bottom-1.5 left-1/2 w-px bg-primary/35 pointer-events-none"></div>
+<!-- Label -->
+<span class="relative z-10 font-mono text-xs font-semibold tracking-wider text-primary pointer-events-none" id="steering-readout">STEERING  STR 0%</span>
+<!-- Draggable Steering Thumb -->
+<div class="absolute left-1/2 -translate-x-1/2 w-8 h-8 rounded-full bg-primary/25 border-2 border-primary shadow-[0_0_14px_rgba(0,240,255,0.6)] pointer-events-none transition-transform duration-75" id="steering-thumb"></div>
+</div>
+</section>
+<script>
+    // Top Bar Interactive States
+    const estopLockBtn = document.getElementById('estop-lock-btn');
+    const estopLockLabel = document.getElementById('estop-lock-label');
+    let isLocked = true;
+
+    estopLockBtn.addEventListener('click', () => {
+      isLocked = !isLocked;
+      if (isLocked) {
+        estopLockBtn.classList.add('crimson-pulse', 'bg-[#FF3B30]/15', 'border-[#FF3B30]/80', 'text-[#FF3B30]');
+        estopLockBtn.classList.remove('bg-primary/15', 'border-primary/60', 'text-primary');
+        estopLockLabel.textContent = '急停已锁定 · 点击解除';
+      } else {
+        estopLockBtn.classList.remove('crimson-pulse', 'bg-[#FF3B30]/15', 'border-[#FF3B30]/80', 'text-[#FF3B30]');
+        estopLockBtn.classList.add('bg-primary/15', 'border-primary/60', 'text-primary');
+        estopLockLabel.textContent = '系统已解锁 · 运行中';
+      }
+    });
+
+    document.getElementById('estop-btn').addEventListener('click', () => {
+      isLocked = true;
+      estopLockBtn.classList.add('crimson-pulse', 'bg-[#FF3B30]/15', 'border-[#FF3B30]/80', 'text-[#FF3B30]');
+      estopLockBtn.classList.remove('bg-primary/15', 'border-primary/60', 'text-primary');
+      estopLockLabel.textContent = '急停已锁定 · 点击解除';
+    });
+
+    const headlightBtn = document.getElementById('headlight-btn');
+    const headlightLabel = document.getElementById('headlight-label');
+    const headlightIcon = document.getElementById('headlight-icon');
+    let lightsOn = false;
+
+    headlightBtn.addEventListener('click', () => {
+      lightsOn = !lightsOn;
+      headlightLabel.textContent = lightsOn ? '车灯 ON' : '车灯 OFF';
+      headlightIcon.style.fontVariationSettings = lightsOn ? "'FILL' 1" : "'FILL' 0";
+      headlightBtn.classList.toggle('border-primary', lightsOn);
+      headlightBtn.classList.toggle('bg-primary/20', lightsOn);
+    });
+
+    const driveModeBtn = document.getElementById('drive-mode-btn');
+    const modeEco = document.getElementById('mode-eco');
+    const modeTurbo = document.getElementById('mode-turbo');
+    let isTurbo = false;
+
+    driveModeBtn.addEventListener('click', () => {
+      isTurbo = !isTurbo;
+      if (isTurbo) {
+        modeEco.className = 'font-display text-xs font-semibold text-white/50';
+        modeTurbo.className = 'font-display text-xs font-bold text-[#FF3B30]';
+      } else {
+        modeEco.className = 'font-display text-xs font-bold text-primary';
+        modeTurbo.className = 'font-display text-xs font-semibold text-white/50';
+      }
+    });
+
+    // 2D Omnidirectional Joystick
+    const pad = document.getElementById('joystick-pad');
+    const puck = document.getElementById('joystick-puck');
+    const omniReadout = document.getElementById('omni-readout');
+    let draggingJoy = false;
+
+    function updateJoystick(clientX, clientY) {
+      const rect = pad.getBoundingClientRect();
+      const cx = rect.left + rect.width / 2;
+      const cy = rect.top + rect.height / 2;
+      const maxR = rect.width / 2 - 26;
+
+      let dx = clientX - cx;
+      let dy = clientY - cy;
+      const dist = Math.hypot(dx, dy);
+      if (dist > maxR) {
+        dx = (dx / dist) * maxR;
+        dy = (dy / dist) * maxR;
+      }
+
+      puck.style.transform = `translate(${dx}px, ${dy}px)`;
+      const thr = Math.round((-dy / maxR) * 100);
+      const stf = Math.round((dx / maxR) * 100);
+      const thrStr = thr >= 0 ? `+${thr}%` : `${thr}%`;
+      const stfStr = stf >= 0 ? `+${stf}%` : `${stf}%`;
+      omniReadout.textContent = `OMNI  THR ${thrStr}  STF ${stfStr}`;
+    }
+
+    pad.addEventListener('pointerdown', (e) => {
+      draggingJoy = true;
+      pad.setPointerCapture(e.pointerId);
+      updateJoystick(e.clientX, e.clientY);
+    });
+
+    pad.addEventListener('pointermove', (e) => {
+      if (draggingJoy) updateJoystick(e.clientX, e.clientY);
+    });
+
+    pad.addEventListener('pointerup', () => {
+      draggingJoy = false;
+      puck.style.transform = 'translate(0px, 0px)';
+      omniReadout.textContent = 'OMNI  THR +0%  STF +0%';
+    });
+
+    // Horizontal Steering Slider
+    const track = document.getElementById('steering-track');
+    const thumb = document.getElementById('steering-thumb');
+    const strReadout = document.getElementById('steering-readout');
+    let draggingStr = false;
+
+    function updateSteering(clientX) {
+      const rect = track.getBoundingClientRect();
+      const cx = rect.left + rect.width / 2;
+      const maxX = rect.width / 2 - 20;
+      let dx = Math.max(-maxX, Math.min(maxX, clientX - cx));
+      thumb.style.transform = `translate(calc(-50% + ${dx}px), 0)`;
+      const pct = Math.round((dx / maxX) * 100);
+      const pctStr = pct > 0 ? `+${pct}%` : `${pct}%`;
+      strReadout.textContent = `STEERING  STR ${pctStr}`;
+    }
+
+    track.addEventListener('pointerdown', (e) => {
+      draggingStr = true;
+      track.setPointerCapture(e.pointerId);
+      updateSteering(e.clientX);
+    });
+
+    track.addEventListener('pointermove', (e) => {
+      if (draggingStr) updateSteering(e.clientX);
+    });
+
+    track.addEventListener('pointerup', () => {
+      draggingStr = false;
+      thumb.style.transform = 'translate(-50%, 0)';
+      strReadout.textContent = 'STEERING  STR 0%';
+    });
+  </script>
+</body></html>

@@ -3,42 +3,51 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import '../models/telemetry.dart';
-import 'control_math.dart';
 
 class UdpControlService {
   static const Duration sendInterval = Duration(milliseconds: 30);
   static const Duration offlineTimeout = Duration(milliseconds: 500);
   static const Duration interfacePollInterval = Duration(seconds: 2);
+  static const Duration uiNotifyInterval = Duration(milliseconds: 200);
+  static final InternetAddress _targetAddress =
+      InternetAddress(ProtocolCodec.targetIp);
 
   final ValueNotifier<CarTelemetry> telemetry =
       ValueNotifier<CarTelemetry>(const CarTelemetry());
 
   int _throttle = 0;
+  int _strafe = 0;
   int _steering = 0;
   bool _lightOn = false;
   DriveMode _driveMode = DriveMode.eco;
+  OrbitMacro _orbitMacro = OrbitMacro.none;
 
   RawDatagramSocket? _socket;
   InternetAddress? _boundLocalIp;
   Timer? _sendTimer;
   Timer? _ifaceTimer;
+  bool _paused = false;
   bool _disposed = false;
 
-  // 单在途帧 RTT 计时，严守 C:/T: 无序号协议格式
   int? _inFlightSentUs;
   int _lastSentUs = 0;
   int _lastRxMs = 0;
+  int _lastUiNotifyMs = 0;
   double _smoothedLatencyMs = 0.0;
 
   int get throttle => _throttle;
+  int get strafe => _strafe;
   int get steering => _steering;
   bool get lightOn => _lightOn;
   DriveMode get driveMode => _driveMode;
+  OrbitMacro get orbitMacro => _orbitMacro;
   InternetAddress? get boundLocalIp => _boundLocalIp;
 
   Future<void> start() async {
     if (_disposed) return;
+    _paused = false;
     await _refreshNetworkInterface();
+    if (_disposed || _paused) return;
     _ifaceTimer?.cancel();
     _ifaceTimer = Timer.periodic(interfacePollInterval, (_) {
       _refreshNetworkInterface();
@@ -49,13 +58,35 @@ class UdpControlService {
     });
   }
 
-  void setControls({int? throttle, int? steering}) {
+  void pause() {
+    if (_disposed || _paused) return;
+    _paused = true;
+    _sendTimer?.cancel();
+    _sendTimer = null;
+    _ifaceTimer?.cancel();
+    _ifaceTimer = null;
+  }
+
+  Future<void> resume() async {
+    if (_disposed || !_paused) return;
+    await start();
+  }
+
+  /// 透传原始摇杆百分比 (-100..100)，避免与固件侧死区重映射叠加导致死区翻倍。
+  void setControls({int? throttle, int? strafe, int? steering}) {
     if (throttle != null) {
-      _throttle = applyDeadzone(throttle);
+      _throttle = throttle.clamp(-100, 100);
+    }
+    if (strafe != null) {
+      _strafe = strafe.clamp(-100, 100);
     }
     if (steering != null) {
-      _steering = applyDeadzone(steering);
+      _steering = steering.clamp(-100, 100);
     }
+  }
+
+  void setOrbitMacro(OrbitMacro macro) {
+    _orbitMacro = macro;
   }
 
   void setLight(bool on) {
@@ -68,12 +99,28 @@ class UdpControlService {
 
   Future<void> emergencyStop() async {
     _throttle = 0;
+    _strafe = 0;
     _steering = 0;
-    // 突发 3 帧零油门，避免单包丢失导致 300ms 看门狗等待
+    _orbitMacro = OrbitMacro.none;
+    final payload = utf8.encode(ProtocolCodec.encodeEmergencyStop());
     for (int i = 0; i < 3; i++) {
-      _sendNow();
+      _sendRaw(payload);
       if (i < 2) {
         await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+    }
+  }
+
+  Future<void> sendFaultReset() async {
+    _throttle = 0;
+    _strafe = 0;
+    _steering = 0;
+    _orbitMacro = OrbitMacro.none;
+    final payload = utf8.encode(ProtocolCodec.encodeReset());
+    for (int i = 0; i < 3; i++) {
+      _sendRaw(payload);
+      if (i < 2) {
+        await Future<void>.delayed(const Duration(milliseconds: 12));
       }
     }
   }
@@ -95,9 +142,7 @@ class UdpControlService {
         }
         if (foundIp != null) break;
       }
-    } catch (_) {
-      // 忽略网络枚举瞬时异常
-    }
+    } catch (_) {}
 
     if (_disposed) return;
 
@@ -110,6 +155,9 @@ class UdpControlService {
           connectionState: CarConnectionState.noWifiSubnet,
           latencyMs: 0,
           rssi: 0,
+          fault: MotorFaultCode.ok,
+          isBenchMode: false,
+          isArmed: false,
           clearLocalWifiIp: true,
         );
       }
@@ -146,9 +194,7 @@ class UdpControlService {
         onError: (_) {},
         cancelOnError: false,
       );
-    } catch (_) {
-      // iOS 本地网络权限未授权前可能抛异常，下一周期自动重试
-    }
+    } catch (_) {}
   }
 
   void _drainPackets(RawDatagramSocket sock) {
@@ -171,24 +217,41 @@ class UdpControlService {
       }
       _inFlightSentUs = null;
 
-      telemetry.value = telemetry.value.copyWith(
+      final current = telemetry.value;
+      final next = current.copyWith(
         batteryVoltage: parsed.batteryVoltage,
         rssi: parsed.rssi,
         latencyMs: _smoothedLatencyMs.round(),
         connectionState: CarConnectionState.online,
+        fault: parsed.fault,
+        isBenchMode: parsed.isBenchMode,
+        isArmed: parsed.isArmed,
       );
+
+      final criticalChanged = current.connectionState != next.connectionState ||
+          current.fault != next.fault ||
+          current.isBenchMode != next.isBenchMode ||
+          current.isArmed != next.isArmed ||
+          current.localWifiIp != next.localWifiIp;
+      if (criticalChanged ||
+          (nowMs - _lastUiNotifyMs >= uiNotifyInterval.inMilliseconds &&
+              next != current)) {
+        _lastUiNotifyMs = nowMs;
+        telemetry.value = next;
+      }
     }
   }
 
   void _tick() {
-    if (_disposed) return;
+    if (_disposed || _paused) return;
+    if (_socket == null || _boundLocalIp == null) return;
     _sendNow();
 
-    if (_boundLocalIp == null) return;
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     if (_lastRxMs > 0 &&
         nowMs - _lastRxMs > offlineTimeout.inMilliseconds &&
         telemetry.value.connectionState == CarConnectionState.online) {
+      _lastUiNotifyMs = nowMs;
       telemetry.value = telemetry.value.copyWith(
         connectionState: CarConnectionState.connecting,
         latencyMs: 0,
@@ -197,29 +260,30 @@ class UdpControlService {
   }
 
   void _sendNow() {
-    final sock = _socket;
-    if (sock == null) return;
-
     final payload = ProtocolCodec.encodeCommand(
       throttle: _throttle,
       steering: _steering,
       lightOn: _lightOn,
       driveMode: _driveMode,
+      strafe: _strafe,
+      orbitMacro: _orbitMacro,
     );
-    final bytes = utf8.encode(payload);
     final nowUs = DateTime.now().microsecondsSinceEpoch;
     _lastSentUs = nowUs;
     _inFlightSentUs ??= nowUs;
+    _sendRaw(utf8.encode(payload));
+  }
 
+  void _sendRaw(List<int> bytes) {
+    final sock = _socket;
+    if (sock == null) return;
     try {
       sock.send(
         bytes,
-        InternetAddress(ProtocolCodec.targetIp),
+        _targetAddress,
         ProtocolCodec.udpPort,
       );
-    } catch (_) {
-      // iOS 弹出本地网络权限框前会抛 EHOSTUNREACH/EPERM，静默隔离等待授权
-    }
+    } catch (_) {}
   }
 
   void _closeSocket() {

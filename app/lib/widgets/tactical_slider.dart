@@ -1,4 +1,3 @@
-import 'dart:ui';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import '../services/control_math.dart';
@@ -206,25 +205,29 @@ class _TacticalSliderState extends State<TacticalSlider>
     );
 
     if (widget.axis == Axis.vertical) {
-      return Row(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.center,
-        children: <Widget>[
-          _buildTrack(const Size(64, 206), accent),
-          const SizedBox(width: 10),
-          readoutBadge,
-        ],
+      return RepaintBoundary(
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: <Widget>[
+            _buildTrack(const Size(64, 206), accent),
+            const SizedBox(width: 10),
+            readoutBadge,
+          ],
+        ),
       );
     }
 
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.end,
-      children: <Widget>[
-        readoutBadge,
-        const SizedBox(height: 8),
-        _buildTrack(const Size(224, 58), accent),
-      ],
+    return RepaintBoundary(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: <Widget>[
+          readoutBadge,
+          const SizedBox(height: 8),
+          _buildTrack(const Size(224, 58), accent),
+        ],
+      ),
     );
   }
 
@@ -252,27 +255,21 @@ class _TacticalSliderState extends State<TacticalSlider>
           _startSpringReturn();
         }
       },
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(12),
-        child: BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
-          child: Container(
-            width: size.width,
-            height: size.height,
-            decoration: BoxDecoration(
-              color: HudTheme.glassBg,
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: accent.withValues(alpha: 0.30)),
-              boxShadow: HudTheme.glow(accent, blur: 18, alpha: 0.1),
-            ),
-            child: Stack(
-              alignment: Alignment.center,
-              children: <Widget>[
-                _buildTicks(accent),
-                _buildThumb(size, accent),
-              ],
-            ),
-          ),
+      child: Container(
+        width: size.width,
+        height: size.height,
+        decoration: BoxDecoration(
+          color: HudTheme.glassBg,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: accent.withValues(alpha: 0.30)),
+          boxShadow: HudTheme.glow(accent, blur: 12, alpha: 0.08),
+        ),
+        child: Stack(
+          alignment: Alignment.center,
+          children: <Widget>[
+            _buildTicks(accent),
+            _buildThumb(size, accent),
+          ],
         ),
       ),
     );

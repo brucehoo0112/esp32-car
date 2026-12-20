@@ -1,0 +1,145 @@
+#include "yahboom_protocol.h"
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+namespace {
+
+inline float clampFloat(float v, float lo, float hi) {
+  return (v < lo) ? lo : ((v > hi) ? hi : v);
+}
+
+inline int32_t clampI32(int32_t v, int32_t lo, int32_t hi) {
+  return (v < lo) ? lo : ((v > hi) ? hi : v);
+}
+
+bool parseFourInts(const char* s, int32_t out[4]) {
+  const char* p = s;
+  for (int i = 0; i < 4; ++i) {
+    while (*p == ' ' || *p == '\t') ++p;
+    char* end = nullptr;
+    long val = std::strtol(p, &end, 10);
+    if (end == p) return false;
+    out[i] = (int32_t)val;
+    p = end;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (i < 3) {
+      if (*p != ',') return false;
+      ++p;
+    }
+  }
+  return (*p == '\0' || *p == '\r' || *p == '\n');
+}
+
+}  // namespace
+
+int yahboomFormatPwmCommand(const WheelCommand wheel[4],
+                            const int8_t dirSign[4],
+                            float pwmSafeLimit,
+                            bool benchMode,
+                            char* outBuf,
+                            size_t outSize,
+                            int32_t deadzonePwm) {
+  int32_t dummyPwm[4] = {0, 0, 0, 0};
+  return yahboomFormatPwmCommandEx(wheel, dirSign, pwmSafeLimit, benchMode,
+                                   outBuf, outSize, deadzonePwm, dummyPwm);
+}
+
+int yahboomFormatPwmCommandEx(const WheelCommand wheel[4],
+                              const int8_t dirSign[4],
+                              float pwmSafeLimit,
+                              bool benchMode,
+                              char* outBuf,
+                              size_t outSize,
+                              int32_t deadzonePwm,
+                              int32_t outPwm[4]) {
+  int32_t pwm[4] = {0, 0, 0, 0};
+
+  if (!benchMode) {
+    float limit = clampFloat(pwmSafeLimit, 0.0f, 1.0f);
+    int32_t maxPwm = clampI32((int32_t)std::lround(limit * (float)YAHBOOM_PWM_MAX), 0, YAHBOOM_PWM_MAX);
+    int32_t dz = clampI32(deadzonePwm, 0, maxPwm);
+    for (int i = 0; i < 4; ++i) {
+      if (wheel[i].mode == WHEEL_MODE_DRIVE_SLOW_DECAY && maxPwm > 0) {
+        float d = clampFloat(wheel[i].dutyNorm, -limit, limit) * (float)dirSign[i];
+        int32_t rawScaled = (int32_t)std::lround(d * (float)YAHBOOM_PWM_MAX);
+        // 与原 10-bit pwm < 16 (~1.56%) 静区阈值对齐
+        if (std::abs(rawScaled) < 56) {
+          pwm[i] = 0;
+        } else if (dz > 0) {
+          float frac = clampFloat(std::fabs(d) / limit, 0.0f, 1.0f);
+          int32_t mag = clampI32(dz + (int32_t)std::lround(frac * (float)(maxPwm - dz)), dz, maxPwm);
+          pwm[i] = (d >= 0.0f) ? mag : -mag;
+        } else {
+          pwm[i] = clampI32(rawScaled, -maxPwm, maxPwm);
+        }
+      } else {
+        // WHEEL_MODE_COAST 与 WHEEL_MODE_BRAKE_SLOW_DECAY 均下发 0 停止
+        pwm[i] = 0;
+      }
+    }
+  }
+
+  if (outPwm != nullptr) {
+    for (int i = 0; i < 4; ++i) outPwm[i] = pwm[i];
+  }
+  if (outBuf == nullptr || outSize == 0) return 0;
+
+  return std::snprintf(outBuf, outSize, "$pwm:%ld,%ld,%ld,%ld#",
+                       (long)pwm[0], (long)pwm[1], (long)pwm[2], (long)pwm[3]);
+}
+
+int yahboomFormatStopCommand(char* outBuf, size_t outSize) {
+  if (outBuf == nullptr || outSize == 0) return 0;
+  return std::snprintf(outBuf, outSize, "$pwm:0,0,0,0#");
+}
+
+int yahboomFormatUploadMtepCommand(char* outBuf, size_t outSize) {
+  if (outBuf == nullptr || outSize == 0) return 0;
+  return std::snprintf(outBuf, outSize, "$upload:0,1,0#");
+}
+
+void YahboomMtepParser::reset() {
+  len_ = 0;
+  inFrame_ = false;
+}
+
+bool YahboomMtepParser::feedByte(uint8_t byte, int32_t outDelta[4]) {
+  return feedByteEx(byte, outDelta) == ParseResult::kMtep;
+}
+
+YahboomMtepParser::ParseResult YahboomMtepParser::feedByteEx(
+    uint8_t byte, int32_t outDelta[4], char* outRawFrame, size_t outRawSize) {
+  char c = (char)byte;
+  if (c == '$') {
+    bool wasInFrame = inFrame_;
+    inFrame_ = true;
+    len_ = 0;
+    return wasInFrame ? ParseResult::kMalformed : ParseResult::kNone;
+  }
+  if (!inFrame_) {
+    return ParseResult::kNone;
+  }
+  if (c == '#') {
+    buf_[len_] = '\0';
+    inFrame_ = false;
+    size_t frameLen = len_;
+    len_ = 0;
+    if (std::strncmp(buf_, "MTEP:", 5) == 0) {
+      return parseFourInts(buf_ + 5, outDelta) ? ParseResult::kMtep : ParseResult::kMalformed;
+    }
+    if (outRawFrame != nullptr && outRawSize > 0) {
+      std::snprintf(outRawFrame, outRawSize, "$%.*s#", (int)frameLen, buf_);
+    }
+    return ParseResult::kOtherFrame;
+  }
+  if (len_ + 1 < kBufSize) {
+    buf_[len_++] = c;
+  } else {
+    inFrame_ = false;
+    len_ = 0;
+    return ParseResult::kMalformed;
+  }
+  return ParseResult::kNone;
+}

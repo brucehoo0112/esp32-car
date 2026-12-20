@@ -1,5 +1,6 @@
+import 'dart:async';
 import 'dart:math' as math;
-import 'dart:typed_data';
+import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import '../models/telemetry.dart';
 import '../theme/hud_theme.dart';
@@ -8,38 +9,65 @@ class RadarStandbyView extends StatefulWidget {
   const RadarStandbyView({
     super.key,
     required this.frameNotifier,
-    required this.connectionState,
+    required this.telemetryNotifier,
+    this.active = true,
   });
 
-  final ValueNotifier<Uint8List?> frameNotifier;
-  final CarConnectionState connectionState;
+  final ValueListenable<Uint8List?> frameNotifier;
+  final ValueListenable<CarTelemetry> telemetryNotifier;
+  final bool active;
 
   @override
   State<RadarStandbyView> createState() => _RadarStandbyViewState();
 }
 
-class _RadarStandbyViewState extends State<RadarStandbyView>
-    with TickerProviderStateMixin {
-  late final AnimationController _sweepController;
-  late final AnimationController _pulseController;
+class _RadarStandbyViewState extends State<RadarStandbyView> {
+  static const Duration _frameInterval = Duration(milliseconds: 66); // ~15 fps
+  static const int _sweepCycleTicks = 54; // ~3.6s / rev
+  static const int _pulseCycleTicks = 36; // ~2.4s / half-cycle
+
+  final ValueNotifier<int> _tick = ValueNotifier<int>(0);
+  Timer? _timer;
 
   @override
   void initState() {
     super.initState();
-    _sweepController = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 3600),
-    )..repeat();
-    _pulseController = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 2400),
-    )..repeat(reverse: true);
+    widget.frameNotifier.addListener(_syncTimerState);
+    _syncTimerState();
+  }
+
+  @override
+  void didUpdateWidget(covariant RadarStandbyView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.frameNotifier != widget.frameNotifier) {
+      oldWidget.frameNotifier.removeListener(_syncTimerState);
+      widget.frameNotifier.addListener(_syncTimerState);
+    }
+    if (oldWidget.active != widget.active ||
+        oldWidget.frameNotifier != widget.frameNotifier) {
+      _syncTimerState();
+    }
+  }
+
+  void _syncTimerState() {
+    final shouldRun = widget.active && widget.frameNotifier.value == null;
+    if (shouldRun && _timer == null) {
+      _timer = Timer.periodic(_frameInterval, (_) {
+        if (!mounted) return;
+        _tick.value = _tick.value + 1;
+      });
+    } else if (!shouldRun && _timer != null) {
+      _timer?.cancel();
+      _timer = null;
+    }
   }
 
   @override
   void dispose() {
-    _sweepController.dispose();
-    _pulseController.dispose();
+    widget.frameNotifier.removeListener(_syncTimerState);
+    _timer?.cancel();
+    _timer = null;
+    _tick.dispose();
     super.dispose();
   }
 
@@ -52,12 +80,14 @@ class _RadarStandbyViewState extends State<RadarStandbyView>
           return Stack(
             fit: StackFit.expand,
             children: <Widget>[
-              ColoredBox(
-                color: HudTheme.bg,
-                child: Image.memory(
-                  frame,
-                  fit: BoxFit.cover,
-                  gaplessPlayback: true,
+              RepaintBoundary(
+                child: ColoredBox(
+                  color: HudTheme.bg,
+                  child: Image.memory(
+                    frame,
+                    fit: BoxFit.cover,
+                    gaplessPlayback: true,
+                  ),
                 ),
               ),
               const _CornerCrosshairs(),
@@ -65,14 +95,12 @@ class _RadarStandbyViewState extends State<RadarStandbyView>
           );
         }
 
-        final subtitle = widget.connectionState == CarConnectionState.noWifiSubnet
-            ? '请连接 WiFi · ESP32_S3_CAR'
-            : 'NO VIDEO SIGNAL · 192.168.4.1:81';
-
         return Stack(
           fit: StackFit.expand,
           children: <Widget>[
-            const CustomPaint(painter: _TacticalGridPainter()),
+            const RepaintBoundary(
+              child: CustomPaint(painter: _TacticalGridPainter()),
+            ),
             const _CornerCrosshairs(),
             Center(
               child: LayoutBuilder(
@@ -84,19 +112,33 @@ class _RadarStandbyViewState extends State<RadarStandbyView>
                     child: Stack(
                       alignment: Alignment.center,
                       children: <Widget>[
-                        AnimatedBuilder(
-                          animation: Listenable.merge(
-                            <Listenable>[_sweepController, _pulseController],
+                        RepaintBoundary(
+                          child: CustomPaint(
+                            size: Size.square(size),
+                            painter: const _RadarStaticRingsPainter(),
                           ),
-                          builder: (context, _) {
-                            return CustomPaint(
-                              size: Size.square(size),
-                              painter: _RadarReticlePainter(
-                                sweepAngle: _sweepController.value * 2 * math.pi,
-                                pulseValue: _pulseController.value,
-                              ),
-                            );
-                          },
+                        ),
+                        RepaintBoundary(
+                          child: ValueListenableBuilder<int>(
+                            valueListenable: _tick,
+                            builder: (context, tick, _) {
+                              final sweepAngle =
+                                  ((tick % _sweepCycleTicks) / _sweepCycleTicks) *
+                                      2 *
+                                      math.pi;
+                              final phase =
+                                  (tick % (_pulseCycleTicks * 2)) / _pulseCycleTicks;
+                              final pulseValue =
+                                  phase <= 1.0 ? phase : 2.0 - phase;
+                              return CustomPaint(
+                                size: Size.square(size),
+                                painter: _RadarSweepPainter(
+                                  sweepAngle: sweepAngle,
+                                  pulseValue: pulseValue,
+                                ),
+                              );
+                            },
+                          ),
                         ),
                         Container(
                           padding: const EdgeInsets.symmetric(
@@ -111,8 +153,8 @@ class _RadarStandbyViewState extends State<RadarStandbyView>
                             ),
                             boxShadow: HudTheme.glow(
                               HudTheme.cyan,
-                              blur: 14,
-                              alpha: 0.14,
+                              blur: 10,
+                              alpha: 0.12,
                             ),
                           ),
                           child: Column(
@@ -121,20 +163,16 @@ class _RadarStandbyViewState extends State<RadarStandbyView>
                               Row(
                                 mainAxisSize: MainAxisSize.min,
                                 children: <Widget>[
-                                  FadeTransition(
-                                    opacity: Tween<double>(begin: 0.35, end: 1.0)
-                                        .animate(_pulseController),
-                                    child: Container(
-                                      width: 8,
-                                      height: 8,
-                                      decoration: BoxDecoration(
-                                        color: HudTheme.cyan,
-                                        shape: BoxShape.circle,
-                                        boxShadow: HudTheme.glow(
-                                          HudTheme.cyan,
-                                          blur: 8,
-                                          alpha: 0.9,
-                                        ),
+                                  Container(
+                                    width: 8,
+                                    height: 8,
+                                    decoration: BoxDecoration(
+                                      color: HudTheme.cyan,
+                                      shape: BoxShape.circle,
+                                      boxShadow: HudTheme.glow(
+                                        HudTheme.cyan,
+                                        blur: 6,
+                                        alpha: 0.85,
                                       ),
                                     ),
                                   ),
@@ -151,13 +189,23 @@ class _RadarStandbyViewState extends State<RadarStandbyView>
                                 ],
                               ),
                               const SizedBox(height: 3),
-                              Text(
-                                subtitle,
-                                style: HudTheme.monoBase.copyWith(
-                                  fontSize: 10.5,
-                                  letterSpacing: 0.8,
-                                  color: HudTheme.cyan.withValues(alpha: 0.72),
-                                ),
+                              ValueListenableBuilder<CarTelemetry>(
+                                valueListenable: widget.telemetryNotifier,
+                                builder: (context, telemetry, _) {
+                                  final subtitle = telemetry.connectionState ==
+                                          CarConnectionState.noWifiSubnet
+                                      ? '请连接 WiFi · ESP32_S3_CAR'
+                                      : 'NO VIDEO SIGNAL · 192.168.4.1:81';
+                                  return Text(
+                                    subtitle,
+                                    style: HudTheme.monoBase.copyWith(
+                                      fontSize: 10.5,
+                                      letterSpacing: 0.8,
+                                      color:
+                                          HudTheme.cyan.withValues(alpha: 0.72),
+                                    ),
+                                  );
+                                },
                               ),
                             ],
                           ),
@@ -254,7 +302,8 @@ class _TacticalGridPainter extends CustomPainter {
           Colors.transparent,
         ],
         radius: 0.65,
-      ).createShader(Rect.fromCircle(center: center, radius: size.longestSide * 0.55));
+      ).createShader(
+          Rect.fromCircle(center: center, radius: size.longestSide * 0.55));
     canvas.drawRect(Offset.zero & size, radialPaint);
 
     final gridPaint = Paint()
@@ -273,47 +322,13 @@ class _TacticalGridPainter extends CustomPainter {
   bool shouldRepaint(covariant _TacticalGridPainter oldDelegate) => false;
 }
 
-class _RadarReticlePainter extends CustomPainter {
-  const _RadarReticlePainter({
-    required this.sweepAngle,
-    required this.pulseValue,
-  });
-
-  final double sweepAngle;
-  final double pulseValue;
+class _RadarStaticRingsPainter extends CustomPainter {
+  const _RadarStaticRingsPainter();
 
   @override
   void paint(Canvas canvas, Size size) {
     final center = size.center(Offset.zero);
     final radius = size.width / 2;
-
-    // 旋转扫描扇区
-    final sweepRect = Rect.fromCircle(center: center, radius: radius);
-    final sweepPaint = Paint()
-      ..shader = SweepGradient(
-        startAngle: 0,
-        endAngle: math.pi * 2,
-        colors: <Color>[
-          HudTheme.cyan.withValues(alpha: 0.34),
-          HudTheme.cyan.withValues(alpha: 0.0),
-          Colors.transparent,
-        ],
-        stops: const <double>[0.0, 0.22, 1.0],
-        transform: GradientRotation(sweepAngle),
-      ).createShader(sweepRect);
-    canvas.drawCircle(center, radius, sweepPaint);
-
-    // 外圈呼吸环
-    final outerScale = 1.0 + pulseValue * 0.02;
-    final outerAlpha = 0.25 + pulseValue * 0.35;
-    canvas.drawCircle(
-      center,
-      radius * outerScale,
-      Paint()
-        ..color = HudTheme.cyan.withValues(alpha: outerAlpha)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.1,
-    );
 
     // 中圈虚线环
     final midRadius = radius * 0.77;
@@ -360,7 +375,52 @@ class _RadarReticlePainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant _RadarReticlePainter oldDelegate) {
+  bool shouldRepaint(covariant _RadarStaticRingsPainter oldDelegate) => false;
+}
+
+class _RadarSweepPainter extends CustomPainter {
+  const _RadarSweepPainter({
+    required this.sweepAngle,
+    required this.pulseValue,
+  });
+
+  final double sweepAngle;
+  final double pulseValue;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = size.center(Offset.zero);
+    final radius = size.width / 2;
+
+    final sweepRect = Rect.fromCircle(center: center, radius: radius);
+    final sweepPaint = Paint()
+      ..shader = SweepGradient(
+        startAngle: 0,
+        endAngle: math.pi * 2,
+        colors: <Color>[
+          HudTheme.cyan.withValues(alpha: 0.34),
+          HudTheme.cyan.withValues(alpha: 0.0),
+          Colors.transparent,
+        ],
+        stops: const <double>[0.0, 0.22, 1.0],
+        transform: GradientRotation(sweepAngle),
+      ).createShader(sweepRect);
+    canvas.drawCircle(center, radius, sweepPaint);
+
+    final outerScale = 1.0 + pulseValue * 0.02;
+    final outerAlpha = 0.25 + pulseValue * 0.35;
+    canvas.drawCircle(
+      center,
+      radius * outerScale,
+      Paint()
+        ..color = HudTheme.cyan.withValues(alpha: outerAlpha)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.1,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _RadarSweepPainter oldDelegate) {
     return oldDelegate.sweepAngle != sweepAngle ||
         oldDelegate.pulseValue != pulseValue;
   }

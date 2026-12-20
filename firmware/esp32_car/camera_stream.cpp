@@ -1,9 +1,12 @@
 #include "camera_stream.h"
 #include "config.h"
+
+static bool cameraReady = false;
+
+#if ENABLE_CAMERA == 1
 #include <esp_camera.h>
 #include <esp_http_server.h>
 
-static bool cameraReady = false;
 static httpd_handle_t streamHttpd = nullptr;
 
 #define PART_BOUNDARY "123456789000000000000987654321"
@@ -51,7 +54,6 @@ static esp_err_t streamHandler(httpd_req_t* req) {
 }
 
 static bool initCameraHardware() {
-#if ENABLE_CAMERA == 1
   camera_config_t cfg;
   memset(&cfg, 0, sizeof(cfg));
   cfg.ledc_channel = LEDC_CHANNEL_4;
@@ -95,10 +97,6 @@ static bool initCameraHardware() {
   }
   Serial.printf("[图传] 摄像头就绪（PSRAM=%s）\n", psramFound() ? "是" : "否");
   return true;
-#else
-  Serial.println("[图传] ENABLE_CAMERA=0（保护当前电机 GPIO），已跳过摄像头探测");
-  return false;
-#endif
 }
 
 void cameraStreamInit() {
@@ -130,5 +128,11 @@ void cameraStreamInit() {
     Serial.println("[图传] HTTP 服务启动失败（不影响控车）");
   }
 }
+#else
+void cameraStreamInit() {
+  cameraReady = false;
+  Serial.println("[图传] ENABLE_CAMERA=0，已跳过摄像头与 HTTP 图传服务启动");
+}
+#endif
 
 bool cameraStreamIsReady() { return cameraReady; }

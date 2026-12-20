@@ -1,130 +1,613 @@
 #include "motor.h"
+#include "blackbox_service.h"
 #include "config.h"
+#include "peripherals.h"
+#include "yahboom_protocol.h"
+#include <cmath>
+#include <esp_task_wdt.h>
 
-static bool moving = false;
-static int currentLeftPct = 0;
-static int currentRightPct = 0;
-static int lastLeftPwm = 0;
-static int lastRightPwm = 0;
+static constexpr int8_t MOTOR_DIR_SIGN[4] = {M1_DIR_SIGN, M2_DIR_SIGN, M3_DIR_SIGN, M4_DIR_SIGN};
+static constexpr int8_t ENC_DIR_SIGN[4]   = {ENC1_DIR_SIGN, ENC2_DIR_SIGN, ENC3_DIR_SIGN, ENC4_DIR_SIGN};
 
-static int applyDeadzone(int val) {
-  val = constrain(val, -100, 100);
-  return (abs(val) <= CONTROL_DEADZONE) ? 0 : val;
+struct SharedControl {
+  float    targetVx        = 0.0f;
+  float    targetVy        = 0.0f;
+  float    targetWz        = 0.0f;
+  uint32_t neutralFrameSeq = 0;
+  uint32_t lastCmdMs       = 0;
+  bool     hasEverGotCmd   = false;
+  bool     estopReq        = false;
+  bool     manualResetReq  = false;
+  int8_t   rawThr          = 0;
+  int8_t   rawStr          = 0;
+  int8_t   rawStrafe       = 0;
+  bool     turboMode       = false;
+  uint8_t  macro           = 0;
+  bool     lightOn         = false;
+  int8_t   wifiRssi        = 0;
+  uint8_t  udpRxCount      = 0;
+  MotorTelemetry telem     = {};
+};
+
+static ChassisConfig makeChassisConfigFromMacros() {
+  ChassisConfig c;
+  c.benchMode              = (BENCH_USB_NO_BATTERY_MODE != 0);
+  c.openLoopCalibMode      = (OPEN_LOOP_CALIB_MODE != 0);
+  c.controlDeadzone        = CONTROL_DEADZONE;
+  c.armNeutralFrames       = ARM_NEUTRAL_FRAMES;
+  c.cmdSoftTimeoutMs       = CMD_SOFT_TIMEOUT_MS;
+  c.cmdHardTimeoutMs       = CMD_HARD_TIMEOUT_MS;
+  c.ctrlDtS                = CTRL_PERIOD_MS / 1000.0f;
+  c.wheelDiameterM         = WHEEL_DIAMETER_M;
+  c.wheelbaseM             = WHEELBASE_M;
+  c.trackWidthM            = TRACK_WIDTH_M;
+  c.ticksPerRev            = (float)(ENC_BASE_PPR * MOTOR_GEAR_RATIO * ENC_QUAD_MULT);
+  c.pwmSafeLimit           = PWM_SAFE_LIMIT;
+  c.maxVxMps               = MAX_VX_MPS;
+  c.maxVyMps               = MAX_VY_MPS;
+  c.maxWzRadps             = MAX_WZ_RADPS;
+  c.maxWheelMps            = MAX_WHEEL_MPS;
+  c.ecoSpeedScale          = ECO_SPEED_SCALE;
+  c.orbitTangentMps        = ORBIT_TANGENT_MPS;
+  c.orbitRadiusM           = ORBIT_RADIUS_M;
+  c.accelVxLimit           = ACCEL_VX_LIMIT;
+  c.decelVxLimit           = DECEL_VX_LIMIT;
+  c.accelVyLimit           = ACCEL_VY_LIMIT;
+  c.decelVyLimit           = DECEL_VY_LIMIT;
+  c.accelWzLimit           = ACCEL_WZ_LIMIT;
+  c.decelWzLimit           = DECEL_WZ_LIMIT;
+  c.reversalHoldCycles     = REVERSAL_HOLD_CYCLES;
+  c.reversalSafeMps        = REVERSAL_SAFE_MPS;
+  c.pidKff                 = PID_KFF;
+  c.pidKp                  = PID_KP;
+  c.pidKi                  = PID_KI;
+  c.pidIntLimit            = PID_INT_LIMIT;
+  c.stallWindowCycles      = STALL_WINDOW_CYCLES;
+  c.stallMinTargetMps      = STALL_MIN_TARGET_MPS;
+  c.stallSpeedRatio        = STALL_SPEED_RATIO;
+  c.stallHighPwmRatio      = STALL_HIGH_PWM_RATIO;
+  c.stallHighConfirmCycles = STALL_HIGH_CONFIRM_CYCLES;
+  c.stallLowPwmRatio       = STALL_LOW_PWM_RATIO;
+  c.stallLowConfirmCycles  = STALL_LOW_CONFIRM_CYCLES;
+  c.polarityFaultPwmRatio  = POLARITY_FAULT_PWM_RATIO;
+  c.polarityFaultMinMps    = POLARITY_FAULT_MIN_MPS;
+  c.polarityConfirmCycles  = POLARITY_CONFIRM_CYCLES;
+  c.vbatSensorMinV         = VBAT_SENSOR_MIN_V;
+  c.vbatSensorMaxV         = VBAT_SENSOR_MAX_V;
+  c.vbatSensorFaultCycles  = VBAT_SENSOR_FAULT_CYCLES;
+  c.vbatRegenOvervoltV     = VBAT_REGEN_OVERVOLT_V;
+  c.vbatRegenRecoverV      = VBAT_REGEN_RECOVER_V;
+  c.vbatNominalV           = VBAT_NOMINAL_V;
+  c.vbatWarnV              = VBAT_WARN_V;
+  c.vbatCutoffV            = VBAT_CUTOFF_V;
+  c.vbatRecoverV           = VBAT_RECOVER_V;
+  c.vbatCutoffCycles       = VBAT_CUTOFF_CYCLES;
+  return c;
 }
 
-static int applyAccelRamp(int currentPct, int targetPct) {
-  // 减速、归零或反打方向时立即响应，确保刹车与转向干脆
-  if (targetPct == 0) return 0;
-  if ((currentPct > 0 && targetPct < 0) || (currentPct < 0 && targetPct > 0)) {
-    return 0;  // 先经零点换向
+static HardwareSerial    g_drvSerial(1);
+static YahboomMtepParser g_mtepParser;
+static ChassisControl    g_chassis(makeChassisConfigFromMacros());
+static SharedControl     g_ctrl;
+static portMUX_TYPE      g_ctrlMux = portMUX_INITIALIZER_UNLOCKED;
+static TaskHandle_t      g_ctrlTaskHandle = nullptr;
+static bool              s_lastPwmWasZero = false;
+static uint8_t           s_zeroKeepaliveCnt = 0;
+
+// ======================== Yahboom 四路驱动板 UART1 硬件 Adapter ========================
+static void sendDriverRaw(const char* cmd) {
+  if (cmd == nullptr) return;
+  g_drvSerial.write((const uint8_t*)cmd, strlen(cmd));
+}
+
+static void sendDriverStopBurst() {
+  char stopBuf[24];
+  yahboomFormatStopCommand(stopBuf, sizeof(stopBuf));
+  for (int i = 0; i < 3; ++i) {
+    sendDriverRaw(stopBuf);
+    delay(4);
   }
-  int curAbs = abs(currentPct);
-  int tgtAbs = abs(targetPct);
-  if (tgtAbs <= curAbs) {
-    return targetPct;
+}
+
+static void initDriverUart() {
+  s_lastPwmWasZero = false;
+  s_zeroKeepaliveCnt = 0;
+  g_drvSerial.setRxBufferSize(512);
+  g_drvSerial.begin(DRV_UART_BAUD, SERIAL_8N1, PIN_DRV_UART_RX, PIN_DRV_UART_TX);
+  g_mtepParser.reset();
+
+  // 启动/看门狗复位后第一毫秒立刻连发 3 帧急停，防止驱动板保持上一次 PWM
+  sendDriverStopBurst();
+
+  // 下发基础电机参数与编码器 10ms 实时增量上报 ($upload:0,1,0#)
+  char cfgBuf[32];
+  sendDriverRaw("$mtype:1#");
+  delay(20);
+  snprintf(cfgBuf, sizeof(cfgBuf), "$mphase:%d#", MOTOR_GEAR_RATIO);
+  sendDriverRaw(cfgBuf);
+  delay(20);
+  snprintf(cfgBuf, sizeof(cfgBuf), "$mline:%d#", ENC_BASE_PPR);
+  sendDriverRaw(cfgBuf);
+  delay(20);
+  snprintf(cfgBuf, sizeof(cfgBuf), "$wdiameter:%.3f#", WHEEL_DIAMETER_M * 1000.0f);
+  sendDriverRaw(cfgBuf);
+  delay(20);
+  // 驱动板侧保持 $deadzone:0#，死区补偿由 ESP32 侧受控映射完成，防止双重叠加越过安全上限
+  sendDriverRaw("$deadzone:0#");
+  delay(20);
+
+  char upBuf[24];
+  yahboomFormatUploadMtepCommand(upBuf, sizeof(upBuf));
+  sendDriverRaw(upBuf);
+  delay(20);
+  sendDriverStopBurst();
+}
+
+// 排空 UART1 接收缓冲，累加本 20ms 周期收到的所有 $MTEP 10ms 脉冲增量
+static bool drainDriverEncoders(int32_t outDelta[4],
+                                int32_t outRawDelta[4],
+                                uint8_t& outMtepCount,
+                                uint8_t& outBadCount,
+                                uint32_t nowMs) {
+  for (int i = 0; i < 4; ++i) {
+    outDelta[i] = 0;
+    outRawDelta[i] = 0;
   }
-  int nextAbs = min(tgtAbs, curAbs + MOTOR_ACCEL_STEP_PCT);
-  return (targetPct > 0) ? nextAbs : -nextAbs;
-}
+  outMtepCount = 0;
+  outBadCount = 0;
+  bool gotFrame = false;
+  int32_t frameDelta[4];
+  char rawFrame[96];
 
-static int percentToPwm(int pct, int modeMaxPwm) {
-  if (pct == 0) return 0;
-  int absPct = constrain(abs(pct), 1, 100);
-  int span = max(0, modeMaxPwm - MIN_START_PWM);
-  int pwm = MIN_START_PWM + (absPct * span + 50) / 100;
-  pwm = constrain(pwm, MIN_START_PWM, modeMaxPwm);
-  return (pct > 0) ? pwm : -pwm;
-}
-
-static void setMotorPwm(uint8_t pwmPin, uint8_t in1, uint8_t in2, int prevPwm, int newPwm) {
-  // 仅在正反转切换时先归零 PWM，避免同向调速产生 33Hz 顿挫
-  if ((prevPwm > 0 && newPwm < 0) || (prevPwm < 0 && newPwm > 0)) {
-    ledcWrite(pwmPin, 0);
+  while (g_drvSerial.available() > 0) {
+    int ch = g_drvSerial.read();
+    if (ch < 0) break;
+    auto res = g_mtepParser.feedByteEx((uint8_t)ch, frameDelta, rawFrame, sizeof(rawFrame));
+    if (res == YahboomMtepParser::ParseResult::kMtep) {
+      gotFrame = true;
+      if (outMtepCount < 255) outMtepCount++;
+      for (int i = 0; i < 4; ++i) {
+        outRawDelta[i] += frameDelta[i];
+        outDelta[i] += frameDelta[i] * (int32_t)ENC_DIR_SIGN[i];
+      }
+    } else if (res == YahboomMtepParser::ParseResult::kOtherFrame) {
+      blackboxLogEvent(nowMs, "UART_RX", rawFrame);
+    } else if (res == YahboomMtepParser::ParseResult::kMalformed) {
+      if (outBadCount < 255) outBadCount++;
+    }
   }
-  if (newPwm > 0) {
-    digitalWrite(in1, HIGH);
-    digitalWrite(in2, LOW);
-  } else if (newPwm < 0) {
-    digitalWrite(in1, LOW);
-    digitalWrite(in2, HIGH);
-  } else {
-    digitalWrite(in1, LOW);
-    digitalWrite(in2, LOW);
+  return gotFrame;
+}
+
+static void applyWheelOutputs(const WheelCommand wheel[4],
+                              bool forceSend = false,
+                              int32_t outSentPwm[4] = nullptr,
+                              bool* outDidTx = nullptr,
+                              bool* outZeroKeepalive = nullptr) {
+  char cmdBuf[48];
+  int32_t pwm[4] = {0, 0, 0, 0};
+  yahboomFormatPwmCommandEx(wheel, MOTOR_DIR_SIGN, PWM_SAFE_LIMIT,
+                            (BENCH_USB_NO_BATTERY_MODE != 0), cmdBuf, sizeof(cmdBuf),
+                            YAHBOOM_DEADZONE_PWM, pwm);
+  if (outSentPwm != nullptr) {
+    for (int i = 0; i < 4; ++i) outSentPwm[i] = pwm[i];
   }
-  ledcWrite(pwmPin, (uint32_t)abs(newPwm));
+  bool isZeroFrame = (strcmp(cmdBuf, "$pwm:0,0,0,0#") == 0);
+  bool keepalive = (!forceSend && isZeroFrame && s_lastPwmWasZero && s_zeroKeepaliveCnt + 1 >= 10);
+  bool shouldSend = forceSend || !isZeroFrame || !s_lastPwmWasZero || (++s_zeroKeepaliveCnt >= 10);
+  if (shouldSend) {
+    sendDriverRaw(cmdBuf);
+    s_lastPwmWasZero = isZeroFrame;
+    s_zeroKeepaliveCnt = 0;
+  }
+  if (outDidTx) *outDidTx = shouldSend;
+  if (outZeroKeepalive) *outZeroKeepalive = keepalive;
 }
 
-void motorStop() {
-  ledcWrite(PIN_PWMA, 0);
-  ledcWrite(PIN_PWMB, 0);
-  digitalWrite(PIN_AIN1, LOW);
-  digitalWrite(PIN_AIN2, LOW);
-  digitalWrite(PIN_BIN1, LOW);
-  digitalWrite(PIN_BIN2, LOW);
-  digitalWrite(PIN_STBY, LOW);
-  currentLeftPct = 0;
-  currentRightPct = 0;
-  lastLeftPwm = 0;
-  lastRightPwm = 0;
-  moving = false;
+static inline int16_t clampI16(long v) {
+  if (v > 32767L) return 32767;
+  if (v < -32768L) return -32768;
+  return (int16_t)v;
 }
 
+static inline uint16_t clampU16(long v) {
+  if (v < 0L) return 0;
+  if (v > 65535L) return 65535U;
+  return (uint16_t)v;
+}
+
+struct BlackboxAuxMeta {
+  int8_t rawThr = 0;
+  int8_t rawStr = 0;
+  int8_t rawStrafe = 0;
+  bool turbo = false;
+  uint8_t macro = 0;
+  bool light = false;
+  int8_t rssi = 0;
+  uint8_t udpRxCount = 0;
+  uint8_t mtepCount = 0;
+  uint8_t uartBadCount = 0;
+  uint8_t txFlags = 0;
+  uint16_t cmdAgeMs = 0;
+  uint16_t loopExecUs = 0;
+  int32_t rawEncDelta[4] = {0, 0, 0, 0};
+  int32_t sentPwm[4] = {0, 0, 0, 0};
+  float rawVbat = 0.0f;
+  float cmdVx = 0.0f;
+  float cmdVy = 0.0f;
+  float cmdWz = 0.0f;
+};
+
+static BlackboxRecord buildBlackboxRecord(uint32_t nowMs,
+                                          uint32_t tick50Hz,
+                                          const ChassisStepOutput& out,
+                                          const BlackboxAuxMeta& meta) {
+  BlackboxRecord r = {};
+  r.tsMs = nowMs;
+  r.tick50Hz = tick50Hz;
+  r.cmdAgeMs = meta.cmdAgeMs;
+  r.loopExecUs = meta.loopExecUs;
+
+  r.rawThr = meta.rawThr;
+  r.rawStr = meta.rawStr;
+  r.rawStrafe = meta.rawStrafe;
+  uint8_t udpClamped = (meta.udpRxCount > 15) ? 15 : meta.udpRxCount;
+  r.inputFlags = (meta.turbo ? 0x01U : 0U) |
+                 ((meta.macro & 0x03U) << 1) |
+                 (meta.light ? 0x08U : 0U) |
+                 ((udpClamped & 0x0FU) << 4);
+  r.wifiRssi = meta.rssi;
+  r.mtepFrameCount = meta.mtepCount;
+  r.uartBadFrames = meta.uartBadCount;
+  r.txFlags = meta.txFlags;
+
+  r.cmdVxMm = clampI16(std::lround(meta.cmdVx * 1000.0f));
+  r.cmdVyMm = clampI16(std::lround(meta.cmdVy * 1000.0f));
+  r.cmdWzMrad = clampI16(std::lround(meta.cmdWz * 1000.0f));
+  r.rampVxMm = clampI16(std::lround(out.rampVx * 1000.0f));
+  r.rampVyMm = clampI16(std::lround(out.rampVy * 1000.0f));
+  r.rampWzMrad = clampI16(std::lround(out.rampWz * 1000.0f));
+
+  uint8_t modeBits = 0;
+  for (int i = 0; i < 4; ++i) {
+    r.targetWheelMm[i] = clampI16(std::lround(out.wheelTargetMps[i] * 1000.0f));
+    r.actualWheelMm[i] = clampI16(std::lround(out.wheelActualMps[i] * 1000.0f));
+    r.rawEncDelta[i]   = clampI16(meta.rawEncDelta[i]);
+    r.sentPwm[i]       = clampI16(meta.sentPwm[i]);
+    r.pidIntMilli[i]   = clampI16(std::lround(out.pidIntegral[i] * 1000.0f));
+    modeBits |= (uint8_t)(((uint8_t)out.wheel[i].mode & 0x03U) << (i * 2));
+  }
+  r.wheelModeBits = modeBits;
+
+  r.rawVbatMv = clampU16(std::lround(meta.rawVbat * 1000.0f));
+  r.filteredVbatMv = clampU16(std::lround(out.filteredVbat * 1000.0f));
+  long scalePct = std::lround(out.pwmScale * 100.0f);
+  r.pwmScalePct = (uint8_t)((scalePct < 0) ? 0 : ((scalePct > 100) ? 100 : scalePct));
+
+  r.stateFlags = (out.armed ? 0x01U : 0U) |
+                 (out.moving ? 0x02U : 0U) |
+                 (out.softWatchdogActive ? 0x04U : 0U) |
+                 (out.hardWatchdogTripped ? 0x08U : 0U) |
+                 (out.regenOvervoltActive ? 0x10U : 0U) |
+                 (out.lowVoltWarn ? 0x20U : 0U) |
+                 (out.benchMode ? 0x40U : 0U) |
+                 ((OPEN_LOOP_CALIB_MODE != 0) ? 0x80U : 0U);
+  r.fault = (uint8_t)out.fault;
+  r.eventCode = (uint8_t)out.eventCode;
+  r.maxStallPct = out.maxStallPct;
+  return r;
+}
+
+static SafetyAlertLevel mapAlertLevel(ChassisAlertLevel lvl) {
+  switch (lvl) {
+    case CHASSIS_ALERT_LOW_VOLT_WARN:         return ALERT_LOW_VOLT_WARN;
+    case CHASSIS_ALERT_STALL_FAULT:           return ALERT_STALL_FAULT;
+    case CHASSIS_ALERT_LOW_VOLT_CUTOFF:       return ALERT_LOW_VOLT_CUTOFF;
+    case CHASSIS_ALERT_SENSOR_OR_POWER_FAULT: return ALERT_SENSOR_OR_POWER_FAULT;
+    case CHASSIS_ALERT_ESTOP_LOCKED:          return ALERT_ESTOP_LOCKED;
+    case CHASSIS_ALERT_NONE:
+    default:                                  return ALERT_NONE;
+  }
+}
+
+static void publishTelemetry(const ChassisStepOutput& out) {
+  portENTER_CRITICAL(&g_ctrlMux);
+  for (int i = 0; i < 4; ++i) {
+    g_ctrl.telem.wheelRpm[i]    = out.wheelRpm[i];
+    g_ctrl.telem.wheelPwmPct[i] = out.wheelPwmPct[i];
+  }
+  g_ctrl.telem.batteryVolt        = out.filteredVbat;
+  g_ctrl.telem.lowVoltWarn        = out.lowVoltWarn;
+  g_ctrl.telem.softWatchdogActive = out.softWatchdogActive;
+  g_ctrl.telem.watchdogTripped    = out.hardWatchdogTripped;
+  g_ctrl.telem.armed              = out.armed;
+  g_ctrl.telem.moving             = out.moving;
+  g_ctrl.telem.benchMode          = out.benchMode;
+  g_ctrl.telem.fault              = out.fault;
+  portEXIT_CRITICAL(&g_ctrlMux);
+}
+
+// ======================== Core 1: 50Hz RTOS 调度与单一串口写入任务 ========================
+static void motorControlTask(void* pvParameters) {
+  (void)pvParameters;
+
+  esp_task_wdt_config_t wdtCfg = {
+    .timeout_ms = CTRL_TASK_WDT_TIMEOUT_MS,
+    .idle_core_mask = 0,
+    .trigger_panic = true,
+  };
+  if (esp_task_wdt_reconfigure(&wdtCfg) == ESP_ERR_INVALID_STATE) {
+    esp_task_wdt_init(&wdtCfg);
+  }
+  esp_task_wdt_add(nullptr);
+
+  const TickType_t periodTicks = pdMS_TO_TICKS(CTRL_PERIOD_MS);
+  TickType_t nextWake = xTaskGetTickCount() + periodTicks;
+  uint32_t tick50Hz = 0;
+  uint32_t lastMtepMs = millis();
+  uint32_t lastUploadRetryMs = 0;
+  bool     hadSessionActivity = false;
+  uint32_t idleSinceMs = 0;
+  uint32_t lastAutoFlushMs = 0;
+  MotorFault prevFault = MOTOR_FAULT_NONE;
+
+  while (true) {
+    while (true) {
+      TickType_t nowTick = xTaskGetTickCount();
+      int32_t remTicks = (int32_t)(nextWake - nowTick);
+      if (remTicks <= 0) break;
+
+      uint32_t notified = ulTaskNotifyTake(pdTRUE, (TickType_t)remTicks);
+      if (notified > 0) {
+        bool needImmediateEstop = false;
+        portENTER_CRITICAL(&g_ctrlMux);
+        if (g_ctrl.estopReq) {
+          needImmediateEstop = true;
+          g_ctrl.estopReq = false;
+        }
+        portEXIT_CRITICAL(&g_ctrlMux);
+
+        if (needImmediateEstop) {
+          ChassisStepOutput estopOut = g_chassis.triggerImmediateEstop();
+          int32_t estopPwm[4] = {0, 0, 0, 0};
+          applyWheelOutputs(estopOut.wheel, true, estopPwm);
+          applyWheelOutputs(estopOut.wheel, true);
+          publishTelemetry(estopOut);
+          uint32_t estopNow = millis();
+          BlackboxAuxMeta estopMeta;
+          estopMeta.txFlags = 0x05U;  // sentPwm + estopNow
+          estopMeta.rawVbat = estopOut.filteredVbat;
+          blackboxRecordFromCtrl(buildBlackboxRecord(estopNow, tick50Hz, estopOut, estopMeta));
+          if (estopOut.eventMessage != nullptr) {
+            blackboxLogEvent(estopNow, "ESTOP", estopOut.eventMessage);
+            Serial.println(estopOut.eventMessage);
+          }
+        }
+      }
+    }
+    nextWake += periodTicks;
+    if ((int32_t)(xTaskGetTickCount() - nextWake) > (int32_t)periodTicks) {
+      nextWake = xTaskGetTickCount() + periodTicks;
+    }
+
+    uint32_t t0Us = micros();
+    esp_task_wdt_reset();
+    tick50Hz++;
+    if (tick50Hz == 250) {
+      Serial.printf("[系统] 控制任务栈最小余量 HighWaterMark = %u bytes\n",
+                    (unsigned int)uxTaskGetStackHighWaterMark(nullptr));
+    }
+
+    uint32_t nowMs = millis();
+    ChassisInput in;
+    BlackboxAuxMeta meta;
+    bool gotMtep = drainDriverEncoders(in.encDelta, meta.rawEncDelta,
+                                       meta.mtepCount, meta.uartBadCount, nowMs);
+    in.rawVbat = batterySampleRawVoltage();
+    meta.rawVbat = in.rawVbat;
+
+    portENTER_CRITICAL(&g_ctrlMux);
+    in.cmdVx          = g_ctrl.targetVx;
+    in.cmdVy          = g_ctrl.targetVy;
+    in.cmdWz          = g_ctrl.targetWz;
+    in.neutralSeq     = g_ctrl.neutralFrameSeq;
+    in.lastCmdMs      = g_ctrl.lastCmdMs;
+    in.hasEverGotCmd  = g_ctrl.hasEverGotCmd;
+    in.estopReq       = g_ctrl.estopReq;
+    in.manualResetReq = g_ctrl.manualResetReq;
+    meta.rawThr       = g_ctrl.rawThr;
+    meta.rawStr       = g_ctrl.rawStr;
+    meta.rawStrafe    = g_ctrl.rawStrafe;
+    meta.turbo        = g_ctrl.turboMode;
+    meta.macro        = g_ctrl.macro;
+    meta.light        = g_ctrl.lightOn;
+    meta.rssi         = g_ctrl.wifiRssi;
+    meta.udpRxCount   = g_ctrl.udpRxCount;
+    g_ctrl.estopReq       = false;
+    g_ctrl.manualResetReq = false;
+    g_ctrl.udpRxCount     = 0;
+    portEXIT_CRITICAL(&g_ctrlMux);
+
+    in.nowMs = nowMs;
+    meta.cmdVx = in.cmdVx;
+    meta.cmdVy = in.cmdVy;
+    meta.cmdWz = in.cmdWz;
+    int32_t age = (int32_t)(nowMs - in.lastCmdMs);
+    meta.cmdAgeMs = clampU16(age < 0 ? 0 : age);
+
+    // 驱动板编码器上报保活：若驱动板后上电或复位导致 $MTEP 断流，每 500ms 自动重发 $upload:0,1,0#
+    bool resentUpload = false;
+    if (gotMtep) {
+      lastMtepMs = in.nowMs;
+    } else if ((int32_t)(in.nowMs - lastMtepMs) > DRV_MTEP_TIMEOUT_MS &&
+               (int32_t)(in.nowMs - lastUploadRetryMs) > 1000) {
+      lastUploadRetryMs = in.nowMs;
+      char upBuf[24];
+      yahboomFormatUploadMtepCommand(upBuf, sizeof(upBuf));
+      sendDriverRaw(upBuf);
+      resentUpload = true;
+      blackboxLogEvent(in.nowMs, "DRV", "MTEP timeout >500ms, resent $upload:0,1,0#");
+      Serial.println("[驱动板] 超过 500ms 未收到 $MTEP 编码器回包，已重发 $upload:0,1,0#");
+    }
+
+    ChassisStepOutput out = g_chassis.step(in);
+    batterySetFilteredVoltage(out.filteredVbat);
+
+    bool didTx = false;
+    bool zeroKeepalive = false;
+    applyWheelOutputs(out.wheel, false, meta.sentPwm, &didTx, &zeroKeepalive);
+    peripheralsUpdateSafetyAlert(mapAlertLevel(out.alertLevel), tick50Hz);
+    publishTelemetry(out);
+
+    if (out.eventMessage != nullptr) {
+      blackboxLogEvent(in.nowMs, "CHASSIS", out.eventMessage);
+      Serial.println(out.eventMessage);
+    }
+
+    meta.txFlags = (didTx ? 0x01U : 0U) |
+                   (resentUpload ? 0x02U : 0U) |
+                   (zeroKeepalive ? 0x08U : 0U);
+    meta.loopExecUs = clampU16((long)(micros() - t0Us));
+
+    bool commAnomaly = (meta.uartBadCount > 0) || resentUpload ||
+                       (out.armed && meta.mtepCount == 0);
+    if (BlackboxRingBuffer::shouldRecordTick(out.armed, out.moving, (uint8_t)out.fault,
+                                             (uint8_t)out.eventCode, commAnomaly, tick50Hz)) {
+      blackboxRecordFromCtrl(buildBlackboxRecord(in.nowMs, tick50Hz, out, meta));
+    }
+
+    if (out.armed || out.moving || (out.fault != MOTOR_FAULT_NONE && out.fault != prevFault)) {
+      hadSessionActivity = true;
+      idleSinceMs = 0;
+    } else if (hadSessionActivity && !out.armed && !out.moving) {
+      if (idleSinceMs == 0) {
+        idleSinceMs = in.nowMs;
+      } else if ((int32_t)(in.nowMs - idleSinceMs) >= BLACKBOX_IDLE_FLUSH_HOLD_MS &&
+                 (lastAutoFlushMs == 0 ||
+                  (int32_t)(in.nowMs - lastAutoFlushMs) >= BLACKBOX_FLUSH_COOLDOWN_MS)) {
+        hadSessionActivity = false;
+        idleSinceMs = 0;
+        lastAutoFlushMs = in.nowMs;
+        blackboxNotifyAutoFlush();
+      }
+    }
+    prevFault = out.fault;
+  }
+}
+
+// ======================== 对外公开接口 ========================
 void motorInit() {
-  const int dirPins[] = {PIN_AIN1, PIN_AIN2, PIN_BIN1, PIN_BIN2, PIN_STBY};
-  for (int p : dirPins) {
-    pinMode(p, OUTPUT);
-    digitalWrite(p, LOW);
-  }
-  ledcAttach(PIN_PWMA, MOTOR_PWM_FREQ_HZ, MOTOR_PWM_RES_BITS);
-  ledcAttach(PIN_PWMB, MOTOR_PWM_FREQ_HZ, MOTOR_PWM_RES_BITS);
-  motorStop();
+  g_chassis.reset();
+  initDriverUart();
+
+  portENTER_CRITICAL(&g_ctrlMux);
+  g_ctrl.lastCmdMs = millis();
+  g_ctrl.hasEverGotCmd = false;
+  g_ctrl.telem.benchMode = (BENCH_USB_NO_BATTERY_MODE != 0);
+  portEXIT_CRITICAL(&g_ctrlMux);
+
+  xTaskCreatePinnedToCore(motorControlTask, "MotorCtrl50Hz", CTRL_TASK_STACK_BYTES,
+                          nullptr, 3, &g_ctrlTaskHandle, 1);
 }
 
-void motorDrivePercent(int throttle, int steering, bool turboMode) {
-  int thr = applyDeadzone(throttle);
-  int str = applyDeadzone(steering);
-
-  if (thr == 0 && str == 0) {
-    motorStop();
-    return;
-  }
-
-  // 实车直觉倒车差速混控：
-  // 前进或原地转向时：left = thr + str, right = thr - str
-  // 倒车（thr < 0）时：向左推（str < 0）车尾左摆，向右推（str > 0）车尾右摆
-  int targetLeft = (thr >= 0) ? (thr + str) : (thr - str);
-  int targetRight = (thr >= 0) ? (thr - str) : (thr + str);
-
-  int maxMag = max(abs(targetLeft), abs(targetRight));
-  if (maxMag > 100) {
-    targetLeft = targetLeft * 100 / maxMag;
-    targetRight = targetRight * 100 / maxMag;
-  }
-
-  currentLeftPct = applyAccelRamp(currentLeftPct, targetLeft);
-  currentRightPct = applyAccelRamp(currentRightPct, targetRight);
-
-  int modeMaxPwm = turboMode ? MAX_PWM : (int)(MAX_PWM * ECO_SPEED_SCALE);
-  modeMaxPwm = constrain(modeMaxPwm, MIN_START_PWM, 255);
-
-  int newLeftPwm = percentToPwm(currentLeftPct, modeMaxPwm);
-  int newRightPwm = percentToPwm(currentRightPct, modeMaxPwm);
-
-  if (LEFT_MOTOR_INVERT) newLeftPwm = -newLeftPwm;
-  if (RIGHT_MOTOR_INVERT) newRightPwm = -newRightPwm;
-
-  digitalWrite(PIN_STBY, HIGH);
-  setMotorPwm(PIN_PWMA, PIN_AIN1, PIN_AIN2, lastLeftPwm, newLeftPwm);
-  setMotorPwm(PIN_PWMB, PIN_BIN1, PIN_BIN2, lastRightPwm, newRightPwm);
-
-  lastLeftPwm = newLeftPwm;
-  lastRightPwm = newRightPwm;
-  moving = (newLeftPwm != 0 || newRightPwm != 0);
-  if (!moving) {
-    digitalWrite(PIN_STBY, LOW);
+void motorEmergencyDisarm() {
+  portENTER_CRITICAL(&g_ctrlMux);
+  g_ctrl.targetVx  = 0.0f;
+  g_ctrl.targetVy  = 0.0f;
+  g_ctrl.targetWz  = 0.0f;
+  g_ctrl.estopReq  = true;
+  g_ctrl.lastCmdMs = millis();
+  portEXIT_CRITICAL(&g_ctrlMux);
+  if (g_ctrlTaskHandle != nullptr) {
+    xTaskNotifyGive(g_ctrlTaskHandle);
   }
 }
 
-bool motorIsMoving() { return moving; }
-int motorGetLastLeftPwm() { return lastLeftPwm; }
-int motorGetLastRightPwm() { return lastRightPwm; }
+void motorDriveMecanum(int throttle, int steering, int strafe, bool turboMode, uint8_t macro) {
+  float vx = 0.0f, vy = 0.0f, wz = 0.0f;
+  bool isNeutral = false;
+  g_chassis.mapJoystick(throttle, steering, strafe, turboMode, macro, vx, vy, wz, isNeutral);
+
+  portENTER_CRITICAL(&g_ctrlMux);
+  g_ctrl.targetVx      = vx;
+  g_ctrl.targetVy      = vy;
+  g_ctrl.targetWz      = wz;
+  g_ctrl.hasEverGotCmd = true;
+  g_ctrl.lastCmdMs     = millis();
+  g_ctrl.rawThr        = (int8_t)((throttle < -100) ? -100 : ((throttle > 100) ? 100 : throttle));
+  g_ctrl.rawStr        = (int8_t)((steering < -100) ? -100 : ((steering > 100) ? 100 : steering));
+  g_ctrl.rawStrafe     = (int8_t)((strafe < -100) ? -100 : ((strafe > 100) ? 100 : strafe));
+  g_ctrl.turboMode     = turboMode;
+  g_ctrl.macro         = macro;
+  if (g_ctrl.udpRxCount < 255) g_ctrl.udpRxCount++;
+  if (isNeutral) {
+    g_ctrl.neutralFrameSeq++;
+  }
+  portEXIT_CRITICAL(&g_ctrlMux);
+}
+
+void motorSetTelemetryAux(bool lightOn, int8_t wifiRssi) {
+  portENTER_CRITICAL(&g_ctrlMux);
+  g_ctrl.lightOn  = lightOn;
+  g_ctrl.wifiRssi = wifiRssi;
+  portEXIT_CRITICAL(&g_ctrlMux);
+}
+
+void motorSetVelocity(float vxMps, float vyMps, float wzRadps) {
+  float vx = 0.0f, vy = 0.0f, wz = 0.0f;
+  bool isNeutral = false;
+  g_chassis.clampVelocity(vxMps, vyMps, wzRadps, vx, vy, wz, isNeutral);
+
+  portENTER_CRITICAL(&g_ctrlMux);
+  g_ctrl.targetVx      = vx;
+  g_ctrl.targetVy      = vy;
+  g_ctrl.targetWz      = wz;
+  g_ctrl.hasEverGotCmd = true;
+  g_ctrl.lastCmdMs     = millis();
+  if (isNeutral) {
+    g_ctrl.neutralFrameSeq++;
+  }
+  portEXIT_CRITICAL(&g_ctrlMux);
+}
+
+void motorRequestFaultReset() {
+  portENTER_CRITICAL(&g_ctrlMux);
+  g_ctrl.targetVx       = 0.0f;
+  g_ctrl.targetVy       = 0.0f;
+  g_ctrl.targetWz       = 0.0f;
+  g_ctrl.manualResetReq = true;
+  g_ctrl.hasEverGotCmd  = true;
+  g_ctrl.lastCmdMs      = millis();
+  portEXIT_CRITICAL(&g_ctrlMux);
+}
+
+bool motorIsMoving() {
+  portENTER_CRITICAL(&g_ctrlMux);
+  bool m = g_ctrl.telem.moving;
+  portEXIT_CRITICAL(&g_ctrlMux);
+  return m;
+}
+
+bool motorIsArmed() {
+  portENTER_CRITICAL(&g_ctrlMux);
+  bool a = g_ctrl.telem.armed;
+  portEXIT_CRITICAL(&g_ctrlMux);
+  return a;
+}
+
+MotorFault motorGetFault() {
+  portENTER_CRITICAL(&g_ctrlMux);
+  MotorFault f = g_ctrl.telem.fault;
+  portEXIT_CRITICAL(&g_ctrlMux);
+  return f;
+}
+
+const char* motorFaultToString(MotorFault fault) {
+  return ChassisControl::faultToString(fault);
+}
+
+void motorGetTelemetry(MotorTelemetry& out) {
+  portENTER_CRITICAL(&g_ctrlMux);
+  out = g_ctrl.telem;
+  portEXIT_CRITICAL(&g_ctrlMux);
+}

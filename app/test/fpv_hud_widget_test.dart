@@ -7,6 +7,7 @@ import 'package:esp32_fpv_hud/services/udp_control_service.dart';
 
 class _FakeUdpService extends UdpControlService {
   int stopCount = 0;
+  int resetCount = 0;
 
   @override
   Future<void> start() async {}
@@ -14,6 +15,11 @@ class _FakeUdpService extends UdpControlService {
   @override
   Future<void> emergencyStop() async {
     stopCount++;
+  }
+
+  @override
+  Future<void> sendFaultReset() async {
+    resetCount++;
   }
 }
 
@@ -23,11 +29,12 @@ class _FakeStreamService extends MjpegStreamService {
 }
 
 void main() {
-  testWidgets('FPV HUD renders radar standby, telemetry bar, and sliders',
+  testWidgets('FPV HUD renders 2D omni joystick, orbit buttons, BENCH badge, and fault/estop reset',
       (WidgetTester tester) async {
     tester.view.physicalSize = const Size(844, 390);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
 
     final udp = _FakeUdpService();
     final stream = _FakeStreamService();
@@ -46,23 +53,36 @@ void main() {
     );
     await tester.pump();
 
+    expect(find.byType(BackdropFilter), findsNothing);
     expect(find.text('等待图传信号'), findsOneWidget);
-    expect(find.text('--.-V'), findsOneWidget);
-    expect(find.text('车灯 OFF'), findsOneWidget);
-    expect(find.text('50% 经济'), findsOneWidget);
-    expect(find.text('100% 狂暴'), findsOneWidget);
-    expect(find.text('急停 STOP'), findsOneWidget);
-    expect(find.text('THR 0%'), findsOneWidget);
+    expect(find.text('THR 0%  STF 0%'), findsOneWidget);
     expect(find.text('STR 0%'), findsOneWidget);
+    expect(find.text('↺ 左环绕'), findsOneWidget);
+    expect(find.text('右环绕 ↻'), findsOneWidget);
+    expect(find.text('BENCH'), findsNothing);
 
-    await tester.tap(find.text('车灯 OFF'));
+    udp.telemetry.value = udp.telemetry.value.copyWith(
+      connectionState: CarConnectionState.online,
+      batteryVoltage: 11.8,
+      fault: MotorFaultCode.stallFL,
+      isBenchMode: true,
+    );
     await tester.pump();
-    expect(find.text('车灯 ON'), findsOneWidget);
-    expect(udp.lightOn, isTrue);
 
-    await tester.tap(find.text('100% 狂暴'));
+    expect(find.text('BENCH'), findsOneWidget);
+    expect(find.text('左前轮故障锁止 · 点击复位'), findsOneWidget);
+    await tester.tap(find.text('左前轮故障锁止 · 点击复位'));
     await tester.pump();
-    expect(udp.driveMode, DriveMode.turbo);
+    expect(udp.resetCount, 1);
+
+    udp.telemetry.value = udp.telemetry.value.copyWith(
+      fault: MotorFaultCode.estopLocked,
+    );
+    await tester.pump();
+    expect(find.text('急停已锁定 · 点击解除'), findsOneWidget);
+    await tester.tap(find.text('急停已锁定 · 点击解除'));
+    await tester.pump();
+    expect(udp.resetCount, 2);
 
     await tester.tap(find.text('急停 STOP'));
     await tester.pump(const Duration(milliseconds: 350));

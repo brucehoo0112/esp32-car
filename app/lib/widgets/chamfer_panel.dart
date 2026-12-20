@@ -1,4 +1,3 @@
-import 'dart:ui';
 import 'package:material_ui/material_ui.dart';
 import '../theme/hud_theme.dart';
 
@@ -57,6 +56,38 @@ class ChamferBorderPainter extends CustomPainter {
   }
 }
 
+class _ChamferPanelPainter extends CustomPainter {
+  const _ChamferPanelPainter({
+    required this.backgroundColor,
+    required this.borderColor,
+    required this.cut,
+  });
+
+  final Color backgroundColor;
+  final Color borderColor;
+  final double cut;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final path = buildChamferPath(size, cut);
+    canvas.drawPath(path, Paint()..color = backgroundColor);
+    canvas.drawPath(
+      path,
+      Paint()
+        ..color = borderColor
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.0,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _ChamferPanelPainter oldDelegate) {
+    return oldDelegate.backgroundColor != backgroundColor ||
+        oldDelegate.borderColor != borderColor ||
+        oldDelegate.cut != cut;
+  }
+}
+
 class ChamferGlassPanel extends StatelessWidget {
   const ChamferGlassPanel({
     super.key,
@@ -80,30 +111,27 @@ class ChamferGlassPanel extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final effectiveBorder = borderColor ?? HudTheme.cyan.withValues(alpha: 0.28);
-    return Container(
+    final hasGlow = glowAlpha > 0.12;
+    return DecoratedBox(
       decoration: BoxDecoration(
-        boxShadow: <BoxShadow>[
-          BoxShadow(
-            color: glowColor.withValues(alpha: glowAlpha),
-            blurRadius: 20,
-          ),
-        ],
+        boxShadow: hasGlow
+            ? <BoxShadow>[
+                BoxShadow(
+                  color: glowColor.withValues(alpha: glowAlpha),
+                  blurRadius: 12,
+                ),
+              ]
+            : const <BoxShadow>[],
       ),
-      child: ClipPath(
-        clipper: ChamferClipper(cut: cut),
-        child: BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
-          child: CustomPaint(
-            foregroundPainter: ChamferBorderPainter(
-              borderColor: effectiveBorder,
-              cut: cut,
-            ),
-            child: Container(
-              color: backgroundColor,
-              padding: padding,
-              child: child,
-            ),
-          ),
+      child: CustomPaint(
+        painter: _ChamferPanelPainter(
+          backgroundColor: backgroundColor,
+          borderColor: effectiveBorder,
+          cut: cut,
+        ),
+        child: Padding(
+          padding: padding,
+          child: child,
         ),
       ),
     );
