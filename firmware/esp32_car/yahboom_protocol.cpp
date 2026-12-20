@@ -54,13 +54,26 @@ int yahboomFormatPwmCommandEx(const WheelCommand wheel[4],
                               size_t outSize,
                               int32_t deadzonePwm,
                               int32_t outPwm[4]) {
+  const int32_t dzArr[4] = {deadzonePwm, deadzonePwm, deadzonePwm, deadzonePwm};
+  return yahboomFormatPwmCommandPerWheel(wheel, dirSign, pwmSafeLimit, benchMode,
+                                         outBuf, outSize, dzArr, outPwm);
+}
+
+int yahboomFormatPwmCommandPerWheel(const WheelCommand wheel[4],
+                                    const int8_t dirSign[4],
+                                    float pwmSafeLimit,
+                                    bool benchMode,
+                                    char* outBuf,
+                                    size_t outSize,
+                                    const int32_t deadzonePwm[4],
+                                    int32_t outPwm[4]) {
   int32_t pwm[4] = {0, 0, 0, 0};
 
   if (!benchMode) {
     float limit = clampFloat(pwmSafeLimit, 0.0f, 1.0f);
     int32_t maxPwm = clampI32((int32_t)std::lround(limit * (float)YAHBOOM_PWM_MAX), 0, YAHBOOM_PWM_MAX);
-    int32_t dz = clampI32(deadzonePwm, 0, maxPwm);
     for (int i = 0; i < 4; ++i) {
+      int32_t dz = (deadzonePwm != nullptr) ? clampI32(deadzonePwm[i], 0, maxPwm) : 0;
       if (wheel[i].mode == WHEEL_MODE_DRIVE_SLOW_DECAY && maxPwm > 0) {
         float d = clampFloat(wheel[i].dutyNorm, -limit, limit) * (float)dirSign[i];
         int32_t rawScaled = (int32_t)std::lround(d * (float)YAHBOOM_PWM_MAX);
@@ -93,6 +106,11 @@ int yahboomFormatPwmCommandEx(const WheelCommand wheel[4],
 int yahboomFormatStopCommand(char* outBuf, size_t outSize) {
   if (outBuf == nullptr || outSize == 0) return 0;
   return std::snprintf(outBuf, outSize, "$pwm:0,0,0,0#");
+}
+
+int yahboomFormatUploadMallCommand(char* outBuf, size_t outSize) {
+  if (outBuf == nullptr || outSize == 0) return 0;
+  return std::snprintf(outBuf, outSize, "$upload:1,0,0#");
 }
 
 int yahboomFormatUploadMtepCommand(char* outBuf, size_t outSize) {
@@ -128,6 +146,9 @@ YahboomMtepParser::ParseResult YahboomMtepParser::feedByteEx(
     len_ = 0;
     if (std::strncmp(buf_, "MTEP:", 5) == 0) {
       return parseFourInts(buf_ + 5, outDelta) ? ParseResult::kMtep : ParseResult::kMalformed;
+    }
+    if (std::strncmp(buf_, "MALL:", 5) == 0) {
+      return parseFourInts(buf_ + 5, outDelta) ? ParseResult::kMall : ParseResult::kMalformed;
     }
     if (outRawFrame != nullptr && outRawSize > 0) {
       std::snprintf(outRawFrame, outRawSize, "$%.*s#", (int)frameLen, buf_);

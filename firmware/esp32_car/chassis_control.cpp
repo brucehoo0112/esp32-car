@@ -443,6 +443,7 @@ ChassisStepOutput ChassisControl::step(const ChassisInput& in) {
       float absTargetMps = std::fabs(wTarget[i]);
 
       if (absPwm >= cfg_.polarityFaultPwmRatio &&
+          (outPwm[i] * wTarget[i] > 0.0f) &&
           (outPwm[i] * actualMps[i] < 0.0f) &&
           std::fabs(actualMps[i]) >= cfg_.polarityFaultMinMps) {
         if (++polarityCounter_[i] >= cfg_.polarityConfirmCycles) {

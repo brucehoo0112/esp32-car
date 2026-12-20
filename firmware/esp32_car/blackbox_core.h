@@ -72,9 +72,12 @@ class BlackboxRingBuffer {
 
   size_t copyOldest(size_t offset, BlackboxRecord* out, size_t maxCount) const;
   size_t pendingSessionCount() const;
+  uint32_t sessionWindowStartSeq(size_t maxRecords) const;
+  size_t copyFromSeq(uint32_t startSeq, BlackboxRecord* out, size_t maxCount) const;
   size_t copySessionWindow(size_t maxRecords, size_t offset,
                            BlackboxRecord* out, size_t maxCount) const;
   void markSessionFlushed();
+  void markSessionFlushedUpTo(uint32_t endSeq);
 
   static bool shouldRecordTick(bool armed, bool moving, uint8_t fault,
                                uint8_t eventCode, bool hasCommAnomaly,
@@ -126,3 +129,35 @@ size_t blackboxPlanEvictions(const BlackboxFileEntry* sortedAsc,
                              uint32_t quotaBytes,
                              uint32_t currentFreeBytes,
                              uint32_t minFreeReserveBytes);
+
+// IEEE 802.3 CRC32 流式计算（初始值传 0xFFFFFFFFU，结束时调用 Final 取反）
+uint32_t blackboxCrc32Update(uint32_t crc, const uint8_t* data, size_t len);
+inline uint32_t blackboxCrc32Final(uint32_t crc) { return crc ^ 0xFFFFFFFFU; }
+
+// 标准 Base64 编码（无换行，写末尾 '\0'）；返回编码后字符数，缓冲不足返回 0
+size_t blackboxBase64Encode(const uint8_t* in, size_t inLen, char* out, size_t outSize);
+
+// 原生 USB 串口黑匣子导出命令解析
+enum class BlackboxSerialCmdType : uint8_t {
+  kNone = 0,
+  kPing,
+  kStatus,
+  kLive,
+  kGet,
+  kRead,
+  kEvents,
+  kFlush,
+  kClear,
+  kDelete,
+  kPurge,
+  kInvalid,
+};
+
+struct BlackboxSerialCmd {
+  BlackboxSerialCmdType type = BlackboxSerialCmdType::kNone;
+  uint32_t runId = 0;
+  uint32_t offset = 0;
+  uint32_t length = 0;
+};
+
+BlackboxSerialCmd blackboxParseSerialCmd(const char* line);

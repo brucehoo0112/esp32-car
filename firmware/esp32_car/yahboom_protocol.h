@@ -24,20 +24,34 @@ int yahboomFormatPwmCommandEx(const WheelCommand wheel[4],
                               int32_t deadzonePwm,
                               int32_t outPwm[4]);
 
+// 逐轮独立死区补偿版 PWM 控制帧格式化 (deadzonePwm[4] 顺序: FL, FR, RL, RR)
+int yahboomFormatPwmCommandPerWheel(const WheelCommand wheel[4],
+                                    const int8_t dirSign[4],
+                                    float pwmSafeLimit,
+                                    bool benchMode,
+                                    char* outBuf,
+                                    size_t outSize,
+                                    const int32_t deadzonePwm[4],
+                                    int32_t outPwm[4]);
+
 // 格式化停止指令: "$pwm:0,0,0,0#"
 int yahboomFormatStopCommand(char* outBuf, size_t outSize);
+
+// 格式化开启累计编码器总脉冲回传指令: "$upload:1,0,0#" (回传 "$MALL:m1,m2,m3,m4#")
+int yahboomFormatUploadMallCommand(char* outBuf, size_t outSize);
 
 // 格式化开启 10ms 实时编码器脉冲增量回传指令: "$upload:0,1,0#"
 int yahboomFormatUploadMtepCommand(char* outBuf, size_t outSize);
 
-// 流式解析 Yahboom 驱动板串口回传的 "$MTEP:m1,m2,m3,m4#" 帧（抗粘包、半包、噪声前缀）
+// 流式解析 Yahboom 驱动板串口回传的 "$MALL:..." / "$MTEP:..." 帧（抗粘包、半包、噪声前缀）
 class YahboomMtepParser {
  public:
   enum class ParseResult : uint8_t {
     kNone = 0,
     kMtep = 1,
     kOtherFrame = 2,
-    kMalformed = 3
+    kMalformed = 3,
+    kMall = 4
   };
 
   void reset();

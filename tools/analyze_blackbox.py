@@ -8,19 +8,24 @@
   python3 tools/analyze_blackbox.py --self-test              # 运行内置编解码与报告自测
 """
 import argparse
+import base64
+import binascii
 import csv
 import datetime
+import glob
 import json
 import math
 import os
 import struct
 import sys
 import tempfile
+import time
 import urllib.request
+import zlib
 from pathlib import Path
 
 HEADER_FMT = "<4sHHIIIIHHI"
-RECORD_FMT = "<IIHHbbbBbbbbhhhhhh4h4h4h4h4hHHBBBBBBH"
+RECORD_FMT = "<IIHHbbbBbBBBhhhhhh4h4h4h4h4hHHBBBBBBH"
 HEADER_SIZE = struct.calcsize(HEADER_FMT)
 RECORD_SIZE = struct.calcsize(RECORD_FMT)
 
@@ -97,7 +102,7 @@ def decode_bbl(data: bytes):
         u = struct.unpack_from(RECORD_FMT, data, offset)
         offset += RECORD_SIZE
         input_flags = u[7]
-        state_flags = u[36]
+        state_flags = u[42]
         rec = {
             "ts_ms": u[0],
             "tick": u[1],
@@ -137,9 +142,9 @@ def decode_bbl(data: bytes):
             "regen_ov": bool(state_flags & 0x10),
             "low_volt_warn": bool(state_flags & 0x20),
             "bench_mode": bool(state_flags & 0x40),
-            "fault": u[42],
-            "event": u[43],
-            "stall_pct": u[44],
+            "fault": u[43],
+            "event": u[44],
+            "stall_pct": u[45],
         }
         records.append(rec)
     return header, records
@@ -361,19 +366,26 @@ def run_self_test():
         rec = struct.pack(
             RECORD_FMT,
             ts, i + 1, 15, 420,
-            50, 0, 0, 0x11, -52, 2, 0, 0x01,
+            50, -10, 20, 0x11, -52, 200, 1, 0x03,
             tgt, 0, 0, tgt, 0, 0,
             tgt, tgt, tgt, tgt,
             act, act, act, act,
             enc, enc, enc, enc,
             pwm, pwm, pwm, pwm,
-            25, 25, 25, 25,
-            11750, 11780, 100, 0xAA, 0x03, 0, ev, 5, 0
+            11, 22, 33, 44,
+            11750, 11780, 100, 0xAA, 0x03, 5 if i == 19 else 0, 8 if i == 1 else ev, 77, 0
         )
         chunks.append(rec)
     raw = b"".join(chunks)
     header, records = decode_bbl(raw)
     assert len(records) == 20
+    assert records[0]["thr"] == 50 and records[0]["str"] == -10 and records[0]["stf"] == 20
+    assert records[0]["mtep_cnt"] == 200 and records[0]["uart_bad"] == 1 and records[0]["tx_flags"] == 0x03
+    assert records[0]["pid_int"] == [11, 22, 33, 44]
+    assert records[0]["state_flags"] == 0x03 and records[0]["armed"] and records[0]["moving"]
+    assert records[1]["event"] == 8
+    assert records[19]["fault"] == 5
+    assert records[0]["stall_pct"] == 77
     summary = analyze_records(header, records)
     assert summary["count"] == 20
     assert summary["startup_delay_avg_ms"] == 40.0
@@ -386,12 +398,223 @@ def run_self_test():
     print("analyze_blackbox self-test: PASSED")
 
 
+def find_serial_port(explicit_port=None):
+    if explicit_port:
+        return explicit_port
+    for pattern in ("/dev/cu.usbmodem*", "/dev/cu.usbserial*"):
+        ports = sorted(glob.glob(pattern))
+        if ports:
+            return ports[0]
+    return None
+
+
+class SerialBlackboxClient:
+    """ESP32-S3 原生 USB CDC 黑匣子导出客户端（@@BBX_* 前缀帧 + Base64 + CRC32 校验）。"""
+
+    def __init__(self, port: str, baud: int = 115200, timeout: float = 1.0):
+        try:
+            import serial  # type: ignore
+        except ImportError as exc:
+            raise RuntimeError("缺少 pyserial，请先运行: pip3 install pyserial") from exc
+        self.port = port
+        self.ser = serial.Serial()
+        self.ser.port = port
+        self.ser.baudrate = baud
+        self.ser.timeout = timeout
+        self.ser.rtscts = False
+        self.ser.dsrdtr = False
+        self.ser.dtr = False
+        self.ser.rts = False
+        self.ser.open()
+        # 等待 USB CDC 稳定并清空开机残留缓存
+        time.sleep(0.15)
+        self.ser.reset_input_buffer()
+
+    def close(self):
+        try:
+            self.ser.close()
+        except Exception:
+            pass
+
+    def _send_cmd(self, cmd: str):
+        self.ser.write((cmd.strip() + "\n").encode("ascii"))
+        self.ser.flush()
+
+    def _read_bbx_line(self, deadline: float):
+        while time.monotonic() < deadline:
+            raw = self.ser.readline()
+            if not raw:
+                continue
+            line = raw.decode("utf-8", errors="replace").strip()
+            if line.startswith("@@BBX_"):
+                return line
+        return None
+
+    def ping(self, retries: int = 4) -> bool:
+        for _ in range(retries):
+            self.ser.reset_input_buffer()
+            self._send_cmd("BBX PING")
+            line = self._read_bbx_line(time.monotonic() + 1.2)
+            if line == "@@BBX_PONG":
+                return True
+            time.sleep(0.2)
+        return False
+
+    def get_status(self) -> dict:
+        self._send_cmd("BBX STATUS")
+        line = self._read_bbx_line(time.monotonic() + 3.0)
+        if not line or not line.startswith("@@BBX_JSON "):
+            raise RuntimeError(f"获取状态失败，收到: {line!r}")
+        return json.loads(line[len("@@BBX_JSON "):])
+
+    def _recv_stream(self, cmd: str, timeout_s: float = 120.0):
+        self._send_cmd(cmd)
+        begin_line = self._read_bbx_line(time.monotonic() + 5.0)
+        if not begin_line:
+            raise RuntimeError(f"命令 {cmd!r} 无响应")
+        if begin_line.startswith("@@BBX_ERR "):
+            raise RuntimeError(begin_line[len("@@BBX_ERR "):])
+        if not begin_line.startswith("@@BBX_BEGIN "):
+            raise RuntimeError(f"意外起始响应: {begin_line!r}")
+        parts = begin_line.split()
+        if len(parts) < 3:
+            raise RuntimeError(f"无效 BEGIN 帧: {begin_line!r}")
+        name = parts[1]
+        expected_len = int(parts[2])
+
+        chunks = []
+        received = 0
+        crc = 0
+        deadline = time.monotonic() + timeout_s
+        while True:
+            line = self._read_bbx_line(deadline)
+            if not line:
+                raise RuntimeError(f"接收 {name} 超时（已收到 {received}/{expected_len} B）")
+            if line.startswith("@@BBX_DATA "):
+                b64 = line[len("@@BBX_DATA "):]
+                try:
+                    payload = base64.b64decode(b64, validate=True)
+                except (binascii.Error, ValueError) as exc:
+                    raise RuntimeError(f"Base64 校验失败 ({name}): {exc}") from exc
+                chunks.append(payload)
+                received += len(payload)
+                crc = zlib.crc32(payload, crc)
+                deadline = time.monotonic() + 5.0
+            elif line.startswith("@@BBX_END "):
+                expected_crc = int(line[len("@@BBX_END "):].strip(), 16)
+                break
+            elif line.startswith("@@BBX_ERR "):
+                raise RuntimeError(line[len("@@BBX_ERR "):])
+
+        data = b"".join(chunks)
+        actual_crc = crc & 0xFFFFFFFF
+        if len(data) != expected_len:
+            raise RuntimeError(f"长度校验失败 ({name}): 收到 {len(data)} B != 预期 {expected_len} B")
+        if actual_crc != expected_crc:
+            raise RuntimeError(
+                f"CRC32 校验失败 ({name}): 收到 0x{actual_crc:08x} != 预期 0x{expected_crc:08x}"
+            )
+        return name, data
+
+    def fetch_live(self) -> bytes:
+        _, data = self._recv_stream("BBX LIVE")
+        return data
+
+    def fetch_file_chunked(self, name: str, chunk_size: int = 4096, max_retries: int = 4) -> bytes:
+        chunks = []
+        offset = 0
+        while True:
+            last_err = None
+            data = None
+            for attempt in range(max_retries):
+                try:
+                    if attempt > 0:
+                        time.sleep(0.08)
+                        self.ser.reset_input_buffer()
+                    _, data = self._recv_stream(f"BBX READ {name} {offset} {chunk_size}", timeout_s=15.0)
+                    break
+                except RuntimeError as exc:
+                    last_err = exc
+            if data is None:
+                raise RuntimeError(f"分块读取 {name} @ {offset} 失败 (重试 {max_retries} 次): {last_err}")
+            if not data:
+                break
+            chunks.append(data)
+            offset += len(data)
+            if len(data) < chunk_size:
+                break
+        return b"".join(chunks)
+
+    def fetch_file(self, name: str) -> bytes:
+        return self.fetch_file_chunked(name)
+
+    def fetch_events(self) -> bytes:
+        _, data = self._recv_stream("BBX EVENTS")
+        return data
+
+    def flush(self) -> str:
+        self._send_cmd("BBX FLUSH")
+        line = self._read_bbx_line(time.monotonic() + 10.0)
+        if not line:
+            raise RuntimeError("BBX FLUSH 无响应")
+        if line.startswith("@@BBX_ERR "):
+            raise RuntimeError(line[len("@@BBX_ERR "):])
+        return line[len("@@BBX_OK "):] if line.startswith("@@BBX_OK ") else line
+
+    def purge(self) -> str:
+        self._send_cmd("BBX PURGE")
+        line = self._read_bbx_line(time.monotonic() + 10.0)
+        if not line:
+            raise RuntimeError("BBX PURGE 无响应")
+        if line.startswith("@@BBX_ERR "):
+            raise RuntimeError(line[len("@@BBX_ERR "):])
+        return line[len("@@BBX_OK "):] if line.startswith("@@BBX_OK ") else line
+
+
+def print_status_info(status: dict):
+    print("\n================ ESP32-S3 黑匣子状态 ================")
+    print(f"底盘: {'ARMED' if status.get('armed') else 'DISARMED'} | "
+          f"运动: {status.get('moving')} | 电压: {status.get('vbat', 0):.2f}V | 故障: {status.get('fault')}")
+    print(f"RAM 缓冲: {status.get('ring_count')}/{status.get('ring_cap')} 帧 "
+          f"(PSRAM={status.get('psram')}, 待落盘={status.get('pending_count')})")
+    print(f"FFat: ready={status.get('ffat_ready')} | 已用 {status.get('flash_used_kb')}/"
+          f"{status.get('flash_quota_kb')} KB | 物理空闲 {status.get('flash_free_kb')} KB")
+    files = status.get("files", [])
+    print(f"历史文件 ({len(files)}/{status.get('max_files')}):")
+    for f in files:
+        print(f"  - {f['name']} ({f['size']} bytes)")
+    print("=====================================================\n")
+
+
+def process_and_save_bbl(raw: bytes, stem: str, out_dir: Path):
+    bbl_path = out_dir / f"{stem}.bbl"
+    bbl_path.write_bytes(raw)
+    print(f"已保存原始文件: {bbl_path} ({len(raw)} bytes)")
+    header, records = decode_bbl(raw)
+    csv_path = out_dir / f"{stem}.csv"
+    html_path = out_dir / f"{stem}.html"
+    write_csv(records, csv_path)
+    summary = analyze_records(header, records)
+    print_summary(summary)
+    write_html_report(records, summary, html_path)
+    print(f"已生成 CSV:  {csv_path}")
+    print(f"已生成波形:  {html_path}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("input_bbl", nargs="?", help="本地 .bbl 文件路径")
     ap.add_argument("--fetch", action="store_true", help="从车端 HTTP 服务拉取日志")
+    ap.add_argument("--serial", action="store_true", help="通过 USB 串口直接拉取黑匣子日志")
+    ap.add_argument("--port", help="USB 串口设备路径（默认自动查找 /dev/cu.usbmodem*）")
+    ap.add_argument("--baud", type=int, default=115200, help="串口波特率 (默认 115200)")
     ap.add_argument("--host", default="192.168.4.1", help="车端 IP (默认 192.168.4.1)")
     ap.add_argument("--file", help="指定拉取 Flash 历史文件名 (如 run_0001.bbl)")
+    ap.add_argument("--status", action="store_true", help="查看车端黑匣子状态与文件清单")
+    ap.add_argument("--all", action="store_true", help="批量拉取 Flash 中的全部历史 .bbl 文件")
+    ap.add_argument("--events", action="store_true", help="拉取离散文本事件日志 events.txt")
+    ap.add_argument("--flush", action="store_true", help="通知车端将待保存会话写入 Flash（须停稳）")
+    ap.add_argument("--purge", action="store_true", help="清空车端 Flash 中的全部历史 .bbl 文件（须停稳）")
     ap.add_argument("--out-dir", default="logs", help="输出目录 (默认 logs)")
     ap.add_argument("--self-test", action="store_true", help="运行内置编解码自测")
     args = ap.parse_args()
@@ -403,7 +626,96 @@ def main():
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    if args.serial:
+        port = find_serial_port(args.port)
+        if not port:
+            sys.exit("未找到 /dev/cu.usbmodem* 或 /dev/cu.usbserial* 设备，请用 --port 指定")
+        print(f"正在通过 USB 串口连接 {port} ...")
+        cli = SerialBlackboxClient(port, baud=args.baud)
+        try:
+            if not cli.ping():
+                sys.exit("USB 串口握手失败（未收到 @@BBX_PONG），请确认已烧录支持 BBX 的新固件")
+            if args.status:
+                print_status_info(cli.get_status())
+                return
+            if args.flush:
+                print("落盘结果:", cli.flush())
+                return
+            if args.purge:
+                print("清空结果:", cli.purge())
+                return
+            if args.events:
+                data = cli.fetch_events()
+                evt_path = out_dir / "events.txt"
+                evt_path.write_bytes(data)
+                print(f"已保存事件日志: {evt_path} ({len(data)} bytes)")
+                if data:
+                    print(data.decode("utf-8", errors="replace"))
+                return
+            if args.all:
+                st = cli.get_status()
+                files = st.get("files", [])
+                if not files:
+                    print("Flash 中暂无历史日志文件。")
+                    return
+                for f in files:
+                    name = f["name"]
+                    print(f"正在拉取 {name} ({f['size']} bytes) ...")
+                    raw = cli.fetch_file(name)
+                    process_and_save_bbl(raw, Path(name).stem, out_dir)
+                return
+            if args.file:
+                print(f"正在拉取 {args.file} ...")
+                raw = cli.fetch_file(args.file)
+                stem = Path(args.file).stem
+            else:
+                print("正在拉取实时 PSRAM 缓冲 live.bbl ...")
+                raw = cli.fetch_live()
+                stem = "blackbox_" + datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            process_and_save_bbl(raw, stem, out_dir)
+            return
+        finally:
+            cli.close()
+
     if args.fetch:
+        if args.status:
+            url = f"http://{args.host}/api/log/status"
+            with urllib.request.urlopen(url, timeout=10) as resp:
+                print_status_info(json.loads(resp.read().decode("utf-8")))
+            return
+        if args.flush:
+            req = urllib.request.Request(f"http://{args.host}/api/log/flush", method="POST")
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                print("落盘结果:", resp.read().decode("utf-8", errors="replace"))
+            return
+        if args.purge:
+            req = urllib.request.Request(f"http://{args.host}/api/log/purge_flash", method="POST")
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                print("清空结果:", resp.read().decode("utf-8", errors="replace"))
+            return
+        if args.events:
+            url = f"http://{args.host}/api/log/events"
+            with urllib.request.urlopen(url, timeout=10) as resp:
+                data = resp.read()
+            evt_path = out_dir / "events.txt"
+            evt_path.write_bytes(data)
+            print(f"已保存事件日志: {evt_path} ({len(data)} bytes)")
+            return
+        if args.all:
+            with urllib.request.urlopen(f"http://{args.host}/api/log/status", timeout=10) as resp:
+                st = json.loads(resp.read().decode("utf-8"))
+            files = st.get("files", [])
+            if not files:
+                print("Flash 中暂无历史日志文件。")
+                return
+            for f in files:
+                name = f["name"]
+                url = f"http://{args.host}/api/log/file?name={name}"
+                print(f"正在从 {url} 拉取黑匣子日志...")
+                with urllib.request.urlopen(url, timeout=20) as resp:
+                    raw = resp.read()
+                process_and_save_bbl(raw, Path(name).stem, out_dir)
+            return
         if args.file:
             url = f"http://{args.host}/api/log/file?name={args.file}"
             stem = Path(args.file).stem
@@ -413,9 +725,8 @@ def main():
         print(f"正在从 {url} 拉取黑匣子日志...")
         with urllib.request.urlopen(url, timeout=10) as resp:
             raw = resp.read()
-        bbl_path = out_dir / f"{stem}.bbl"
-        bbl_path.write_bytes(raw)
-        print(f"已保存原始文件: {bbl_path} ({len(raw)} bytes)")
+        process_and_save_bbl(raw, stem, out_dir)
+        return
     elif args.input_bbl:
         bbl_path = Path(args.input_bbl)
         raw = bbl_path.read_bytes()

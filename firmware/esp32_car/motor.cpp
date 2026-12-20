@@ -6,8 +6,10 @@
 #include <cmath>
 #include <esp_task_wdt.h>
 
-static constexpr int8_t MOTOR_DIR_SIGN[4] = {M1_DIR_SIGN, M2_DIR_SIGN, M3_DIR_SIGN, M4_DIR_SIGN};
-static constexpr int8_t ENC_DIR_SIGN[4]   = {ENC1_DIR_SIGN, ENC2_DIR_SIGN, ENC3_DIR_SIGN, ENC4_DIR_SIGN};
+static constexpr int8_t  MOTOR_DIR_SIGN[4]     = {M1_DIR_SIGN, M2_DIR_SIGN, M3_DIR_SIGN, M4_DIR_SIGN};
+static constexpr int8_t  ENC_DIR_SIGN[4]       = {ENC1_DIR_SIGN, ENC2_DIR_SIGN, ENC3_DIR_SIGN, ENC4_DIR_SIGN};
+static constexpr int32_t WHEEL_DEADZONE_PWM[4] = {YAHBOOM_DEADZONE_PWM_FL, YAHBOOM_DEADZONE_PWM_FR,
+                                                  YAHBOOM_DEADZONE_PWM_RL, YAHBOOM_DEADZONE_PWM_RR};
 
 struct SharedControl {
   float    targetVx        = 0.0f;
@@ -93,6 +95,8 @@ static portMUX_TYPE      g_ctrlMux = portMUX_INITIALIZER_UNLOCKED;
 static TaskHandle_t      g_ctrlTaskHandle = nullptr;
 static bool              s_lastPwmWasZero = false;
 static uint8_t           s_zeroKeepaliveCnt = 0;
+static bool              s_hasMallBaseline = false;
+static int32_t           s_prevMall[4] = {0, 0, 0, 0};
 
 // ======================== Yahboom 四路驱动板 UART1 硬件 Adapter ========================
 static void sendDriverRaw(const char* cmd) {
@@ -112,6 +116,8 @@ static void sendDriverStopBurst() {
 static void initDriverUart() {
   s_lastPwmWasZero = false;
   s_zeroKeepaliveCnt = 0;
+  s_hasMallBaseline = false;
+  for (int i = 0; i < 4; ++i) s_prevMall[i] = 0;
   g_drvSerial.setRxBufferSize(512);
   g_drvSerial.begin(DRV_UART_BAUD, SERIAL_8N1, PIN_DRV_UART_RX, PIN_DRV_UART_TX);
   g_mtepParser.reset();
@@ -119,7 +125,7 @@ static void initDriverUart() {
   // 启动/看门狗复位后第一毫秒立刻连发 3 帧急停，防止驱动板保持上一次 PWM
   sendDriverStopBurst();
 
-  // 下发基础电机参数与编码器 10ms 实时增量上报 ($upload:0,1,0#)
+  // 下发基础电机参数，优先开启累计总脉冲上报 ($upload:1,0,0# -> $MALL)
   char cfgBuf[32];
   sendDriverRaw("$mtype:1#");
   delay(20);
@@ -132,18 +138,18 @@ static void initDriverUart() {
   snprintf(cfgBuf, sizeof(cfgBuf), "$wdiameter:%.3f#", WHEEL_DIAMETER_M * 1000.0f);
   sendDriverRaw(cfgBuf);
   delay(20);
-  // 驱动板侧保持 $deadzone:0#，死区补偿由 ESP32 侧受控映射完成，防止双重叠加越过安全上限
+  // 驱动板侧保持 $deadzone:0#，死区补偿由 ESP32 侧受控逐轮映射完成，防止双重叠加越过安全上限
   sendDriverRaw("$deadzone:0#");
   delay(20);
 
   char upBuf[24];
-  yahboomFormatUploadMtepCommand(upBuf, sizeof(upBuf));
+  yahboomFormatUploadMallCommand(upBuf, sizeof(upBuf));
   sendDriverRaw(upBuf);
   delay(20);
   sendDriverStopBurst();
 }
 
-// 排空 UART1 接收缓冲，累加本 20ms 周期收到的所有 $MTEP 10ms 脉冲增量
+// 批量非阻塞排空 UART1 接收缓冲：优先使用 $MALL 累计总脉冲差分，若仅回 $MTEP 则按 20ms=2x10ms 均值归一化
 static bool drainDriverEncoders(int32_t outDelta[4],
                                 int32_t outRawDelta[4],
                                 uint8_t& outMtepCount,
@@ -155,28 +161,78 @@ static bool drainDriverEncoders(int32_t outDelta[4],
   }
   outMtepCount = 0;
   outBadCount = 0;
-  bool gotFrame = false;
-  int32_t frameDelta[4];
+
+  uint8_t mallCount = 0;
+  uint8_t mtepCount = 0;
+  int32_t latestMall[4] = {0, 0, 0, 0};
+  int32_t mtepSumRaw[4] = {0, 0, 0, 0};
+  int32_t frameData[4] = {0, 0, 0, 0};
   char rawFrame[96];
 
-  while (g_drvSerial.available() > 0) {
-    int ch = g_drvSerial.read();
-    if (ch < 0) break;
-    auto res = g_mtepParser.feedByteEx((uint8_t)ch, frameDelta, rawFrame, sizeof(rawFrame));
-    if (res == YahboomMtepParser::ParseResult::kMtep) {
-      gotFrame = true;
-      if (outMtepCount < 255) outMtepCount++;
-      for (int i = 0; i < 4; ++i) {
-        outRawDelta[i] += frameDelta[i];
-        outDelta[i] += frameDelta[i] * (int32_t)ENC_DIR_SIGN[i];
+  uint8_t rxBuf[256];
+  while (true) {
+    int avail = g_drvSerial.available();
+    if (avail <= 0) break;
+    size_t want = (avail > (int)sizeof(rxBuf)) ? sizeof(rxBuf) : (size_t)avail;
+    size_t got = g_drvSerial.read(rxBuf, want);
+    if (got == 0) break;
+    for (size_t k = 0; k < got; ++k) {
+      auto res = g_mtepParser.feedByteEx(rxBuf[k], frameData, rawFrame, sizeof(rawFrame));
+      if (res == YahboomMtepParser::ParseResult::kMall) {
+        if (mallCount < 255) mallCount++;
+        for (int i = 0; i < 4; ++i) latestMall[i] = frameData[i];
+      } else if (res == YahboomMtepParser::ParseResult::kMtep) {
+        if (mtepCount < 255) mtepCount++;
+        for (int i = 0; i < 4; ++i) mtepSumRaw[i] += frameData[i];
+      } else if (res == YahboomMtepParser::ParseResult::kOtherFrame) {
+        blackboxLogEvent(nowMs, "UART_RX", rawFrame);
+      } else if (res == YahboomMtepParser::ParseResult::kMalformed) {
+        if (outBadCount < 255) outBadCount++;
       }
-    } else if (res == YahboomMtepParser::ParseResult::kOtherFrame) {
-      blackboxLogEvent(nowMs, "UART_RX", rawFrame);
-    } else if (res == YahboomMtepParser::ParseResult::kMalformed) {
-      if (outBadCount < 255) outBadCount++;
     }
   }
-  return gotFrame;
+
+  if (mallCount > 0) {
+    outMtepCount = mallCount;
+    if (!s_hasMallBaseline) {
+      for (int i = 0; i < 4; ++i) s_prevMall[i] = latestMall[i];
+      s_hasMallBaseline = true;
+      return true;
+    }
+    int32_t diff[4];
+    bool jumpDetected = false;
+    for (int i = 0; i < 4; ++i) {
+      diff[i] = latestMall[i] - s_prevMall[i];
+      if (std::abs(diff[i]) > 5000) {
+        jumpDetected = true;
+      }
+    }
+    for (int i = 0; i < 4; ++i) s_prevMall[i] = latestMall[i];
+    if (jumpDetected) {
+      blackboxLogEvent(nowMs, "DRV", "MALL jump reset");
+      return true;
+    }
+    for (int i = 0; i < 4; ++i) {
+      outRawDelta[i] = diff[i];
+      outDelta[i] = diff[i] * (int32_t)ENC_DIR_SIGN[i];
+    }
+    return true;
+  }
+
+  if (mtepCount > 0) {
+    outMtepCount = mtepCount;
+    for (int i = 0; i < 4; ++i) {
+      // Yahboom $MTEP 会高频重复发送 10ms 增量寄存器快照，超过 2 帧时按 20ms = 2×10ms 均值归一化
+      int32_t normRaw = (mtepCount > 2)
+                            ? (int32_t)std::lround((float)mtepSumRaw[i] * 2.0f / (float)mtepCount)
+                            : mtepSumRaw[i];
+      outRawDelta[i] = normRaw;
+      outDelta[i] = normRaw * (int32_t)ENC_DIR_SIGN[i];
+    }
+    return true;
+  }
+
+  return false;
 }
 
 static void applyWheelOutputs(const WheelCommand wheel[4],
@@ -186,9 +242,9 @@ static void applyWheelOutputs(const WheelCommand wheel[4],
                               bool* outZeroKeepalive = nullptr) {
   char cmdBuf[48];
   int32_t pwm[4] = {0, 0, 0, 0};
-  yahboomFormatPwmCommandEx(wheel, MOTOR_DIR_SIGN, PWM_SAFE_LIMIT,
-                            (BENCH_USB_NO_BATTERY_MODE != 0), cmdBuf, sizeof(cmdBuf),
-                            YAHBOOM_DEADZONE_PWM, pwm);
+  yahboomFormatPwmCommandPerWheel(wheel, MOTOR_DIR_SIGN, PWM_SAFE_LIMIT,
+                                  (BENCH_USB_NO_BATTERY_MODE != 0), cmdBuf, sizeof(cmdBuf),
+                                  WHEEL_DEADZONE_PWM, pwm);
   if (outSentPwm != nullptr) {
     for (int i = 0; i < 4; ++i) outSentPwm[i] = pwm[i];
   }
@@ -346,9 +402,11 @@ static void motorControlTask(void* pvParameters) {
   uint32_t tick50Hz = 0;
   uint32_t lastMtepMs = millis();
   uint32_t lastUploadRetryMs = 0;
+  uint8_t  uploadRetryCnt = 0;
   bool     hadSessionActivity = false;
   uint32_t idleSinceMs = 0;
   uint32_t lastAutoFlushMs = 0;
+  uint16_t faultBurstTicks = 0;
   MotorFault prevFault = MOTOR_FAULT_NONE;
 
   while (true) {
@@ -435,19 +493,30 @@ static void motorControlTask(void* pvParameters) {
     int32_t age = (int32_t)(nowMs - in.lastCmdMs);
     meta.cmdAgeMs = clampU16(age < 0 ? 0 : age);
 
-    // 驱动板编码器上报保活：若驱动板后上电或复位导致 $MTEP 断流，每 500ms 自动重发 $upload:0,1,0#
+    // 驱动板编码器上报保活：前 2 次发 $upload:1,0,0# ($MALL)，之后交替尝试 $upload:0,1,0# ($MTEP)
     bool resentUpload = false;
     if (gotMtep) {
       lastMtepMs = in.nowMs;
+      uploadRetryCnt = 0;
     } else if ((int32_t)(in.nowMs - lastMtepMs) > DRV_MTEP_TIMEOUT_MS &&
                (int32_t)(in.nowMs - lastUploadRetryMs) > 1000) {
       lastUploadRetryMs = in.nowMs;
       char upBuf[24];
-      yahboomFormatUploadMtepCommand(upBuf, sizeof(upBuf));
+      bool tryMtep = (uploadRetryCnt >= 2) && ((uploadRetryCnt & 1U) == 0U);
+      if (tryMtep) {
+        yahboomFormatUploadMtepCommand(upBuf, sizeof(upBuf));
+      } else {
+        yahboomFormatUploadMallCommand(upBuf, sizeof(upBuf));
+      }
+      if (uploadRetryCnt < 255) uploadRetryCnt++;
       sendDriverRaw(upBuf);
       resentUpload = true;
-      blackboxLogEvent(in.nowMs, "DRV", "MTEP timeout >500ms, resent $upload:0,1,0#");
-      Serial.println("[驱动板] 超过 500ms 未收到 $MTEP 编码器回包，已重发 $upload:0,1,0#");
+      blackboxLogEvent(in.nowMs, "DRV",
+                       tryMtep ? "ENC timeout >500ms, resent $upload:0,1,0#"
+                               : "ENC timeout >500ms, resent $upload:1,0,0#");
+      if (!blackboxIsSerialExporting()) {
+        Serial.printf("[驱动板] 超过 500ms 未收到编码器回包，已重发 %s\n", upBuf);
+      }
     }
 
     ChassisStepOutput out = g_chassis.step(in);
@@ -469,17 +538,38 @@ static void motorControlTask(void* pvParameters) {
                    (zeroKeepalive ? 0x08U : 0U);
     meta.loopExecUs = clampU16((long)(micros() - t0Us));
 
+    bool isNewFault = (out.fault != MOTOR_FAULT_NONE && out.fault != prevFault);
+    bool shouldRecordFaultActivity = isNewFault &&
+                                     (out.fault != MOTOR_FAULT_VBAT_SENSOR || hadSessionActivity);
+    if (shouldRecordFaultActivity) {
+      faultBurstTicks = 100;  // 故障触发后 2 秒内保持 50Hz 全速录帧留证，随后降回 1Hz
+    } else if (faultBurstTicks > 0) {
+      faultBurstTicks--;
+    }
+
     bool commAnomaly = (meta.uartBadCount > 0) || resentUpload ||
                        (out.armed && meta.mtepCount == 0);
-    if (BlackboxRingBuffer::shouldRecordTick(out.armed, out.moving, (uint8_t)out.fault,
+    uint8_t recFault = (faultBurstTicks > 0) ? (uint8_t)out.fault : 0U;
+    if (BlackboxRingBuffer::shouldRecordTick(out.armed, out.moving, recFault,
                                              (uint8_t)out.eventCode, commAnomaly, tick50Hz)) {
       blackboxRecordFromCtrl(buildBlackboxRecord(in.nowMs, tick50Hz, out, meta));
     }
 
-    if (out.armed || out.moving || (out.fault != MOTOR_FAULT_NONE && out.fault != prevFault)) {
+    bool allWheelsStopped = true;
+    for (int i = 0; i < 4; ++i) {
+      if (std::fabs(out.wheelActualMps[i]) >= 0.02f) {
+        allWheelsStopped = false;
+        break;
+      }
+    }
+    bool cmdZero = (std::fabs(in.cmdVx) < 0.005f &&
+                    std::fabs(in.cmdVy) < 0.005f &&
+                    std::fabs(in.cmdWz) < 0.005f);
+
+    if (out.moving || shouldRecordFaultActivity) {
       hadSessionActivity = true;
       idleSinceMs = 0;
-    } else if (hadSessionActivity && !out.armed && !out.moving) {
+    } else if (hadSessionActivity && !out.moving && allWheelsStopped && cmdZero) {
       if (idleSinceMs == 0) {
         idleSinceMs = in.nowMs;
       } else if ((int32_t)(in.nowMs - idleSinceMs) >= BLACKBOX_IDLE_FLUSH_HOLD_MS &&
@@ -490,6 +580,8 @@ static void motorControlTask(void* pvParameters) {
         lastAutoFlushMs = in.nowMs;
         blackboxNotifyAutoFlush();
       }
+    } else {
+      idleSinceMs = 0;
     }
     prevFault = out.fault;
   }
@@ -593,6 +685,23 @@ bool motorIsArmed() {
   bool a = g_ctrl.telem.armed;
   portEXIT_CRITICAL(&g_ctrlMux);
   return a;
+}
+
+bool motorIsStationary() {
+  portENTER_CRITICAL(&g_ctrlMux);
+  bool moving = g_ctrl.telem.moving;
+  bool cmdZero = (std::fabs(g_ctrl.targetVx) < 0.005f &&
+                  std::fabs(g_ctrl.targetVy) < 0.005f &&
+                  std::fabs(g_ctrl.targetWz) < 0.005f);
+  bool wheelsStopped = true;
+  for (int i = 0; i < 4; ++i) {
+    if (std::fabs(g_ctrl.telem.wheelRpm[i]) >= 5.0f) {
+      wheelsStopped = false;
+      break;
+    }
+  }
+  portEXIT_CRITICAL(&g_ctrlMux);
+  return !moving && cmdZero && wheelsStopped;
 }
 
 MotorFault motorGetFault() {

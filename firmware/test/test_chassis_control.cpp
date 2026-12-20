@@ -507,6 +507,25 @@ void test_yahboom_pwm_format_and_bench_lock() {
 
   yahboomFormatUploadMtepCommand(buf, sizeof(buf));
   EXPECT_TRUE(std::strcmp(buf, "$upload:0,1,0#") == 0);
+
+  yahboomFormatUploadMallCommand(buf, sizeof(buf));
+  EXPECT_TRUE(std::strcmp(buf, "$upload:1,0,0#") == 0);
+
+  // 逐轮独立死区补偿验证
+  WheelCommand wp[4];
+  for (int i = 0; i < 4; ++i) {
+    wp[i].mode = WHEEL_MODE_DRIVE_SLOW_DECAY;
+    wp[i].dutyNorm = 0.39f;  // 0.39 / 0.78 = 0.50
+  }
+  const int8_t dirAll[4] = {1, 1, 1, 1};
+  const int32_t dzAll[4] = {1300, 1450, 1360, 1220};
+  int32_t outPwm[4] = {};
+  yahboomFormatPwmCommandPerWheel(wp, dirAll, 0.78f, false, buf, sizeof(buf), dzAll, outPwm);
+  // maxPwm=2808, frac=0.5: FL=1300+754=2054, FR=1450+679=2129, RL=1360+724=2084, RR=1220+794=2014
+  EXPECT_EQ(outPwm[0], 2054);
+  EXPECT_EQ(outPwm[1], 2129);
+  EXPECT_EQ(outPwm[2], 2084);
+  EXPECT_EQ(outPwm[3], 2014);
   g_passed++;
 }
 
@@ -547,6 +566,45 @@ void test_yahboom_mtep_stream_parser() {
   g_passed++;
 }
 
+void test_hard_braking_no_polarity_false_alarm() {
+  ChassisConfig cfg = defaultCfg();
+  ChassisControl ctrl(cfg);
+
+  // 回中解锁
+  ChassisInput in;
+  in.rawVbat = 11.8f;
+  in.hasEverGotCmd = true;
+  for (int i = 1; i <= 5; ++i) {
+    in.nowMs = i * 20;
+    in.lastCmdMs = in.nowMs;
+    in.neutralSeq = i;
+    ctrl.step(in);
+  }
+
+  // 先建立正向速度 (-0.6 m/s)
+  for (int i = 6; i <= 35; ++i) {
+    in.nowMs = i * 20;
+    in.lastCmdMs = in.nowMs;
+    in.cmdVx = -0.60f;
+    for (int k = 0; k < 4; ++k) in.encDelta[k] = -60;
+    ctrl.step(in);
+  }
+
+  // 急刹：目标快速收敛到接近 0，而轮子仍保持高速负转（触发反向制动力矩）
+  // 期望：绝不误触发 polarityCounter_ / fault
+  ChassisStepOutput last;
+  for (int i = 36; i <= 50; ++i) {
+    in.nowMs = i * 20;
+    in.lastCmdMs = in.nowMs;
+    in.cmdVx = -0.02f;
+    for (int k = 0; k < 4; ++k) in.encDelta[k] = -40;
+    last = ctrl.step(in);
+    EXPECT_EQ(last.fault, MOTOR_FAULT_NONE);
+  }
+  EXPECT_TRUE(last.maxStallPct == 0);
+  g_passed++;
+}
+
 }  // namespace
 
 int main() {
@@ -562,6 +620,7 @@ int main() {
   test_bench_mode_bypasses_vbat_fault();
   test_yahboom_pwm_format_and_bench_lock();
   test_yahboom_mtep_stream_parser();
+  test_hard_braking_no_polarity_false_alarm();
 
   std::printf("ChassisControl host tests: %d passed, %d failed\n", g_passed, g_failed);
   return (g_failed == 0) ? 0 : 1;

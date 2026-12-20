@@ -8,6 +8,12 @@ void blackboxStorageInit();
 // 必须在 WiFi.softAP() 之后调用：在 Core 0 启动落盘任务与 HTTP 80 日志控制台
 void blackboxHttpStart();
 
+// 独立于 Wi-Fi 启动：在 Core 0 启动原生 USB 串口黑匣子导出任务（BBX PING/STATUS/LIVE/GET/EVENTS/...）
+void blackboxSerialStart();
+
+// 返回当前是否正在通过 USB 串口流式导出黑匣子数据（用于抑制 Core 1 异步调试日志交错）
+bool blackboxIsSerialExporting();
+
 // Core 1 50Hz 实时控制任务调用：零阻塞写入环形缓冲（< 5us）
 void blackboxRecordFromCtrl(const BlackboxRecord& rec);
 

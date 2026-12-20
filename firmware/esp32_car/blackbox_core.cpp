@@ -1,5 +1,6 @@
 #include "blackbox_core.h"
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 void BlackboxRingBuffer::init(BlackboxRecord* storage, size_t capacity) {
@@ -46,6 +47,31 @@ size_t BlackboxRingBuffer::pendingSessionCount() const {
   return (pending > count_) ? count_ : pending;
 }
 
+uint32_t BlackboxRingBuffer::sessionWindowStartSeq(size_t maxRecords) const {
+  size_t pending = pendingSessionCount();
+  size_t windowLen = (pending > maxRecords) ? maxRecords : pending;
+  return totalPushed_ - (uint32_t)windowLen;
+}
+
+size_t BlackboxRingBuffer::copyFromSeq(uint32_t startSeq, BlackboxRecord* out, size_t maxCount) const {
+  if (storage_ == nullptr || out == nullptr || maxCount == 0 || count_ == 0) {
+    return 0;
+  }
+  uint32_t oldestSeq = totalPushed_ - (uint32_t)count_;
+  uint32_t effectiveStart = startSeq;
+  if ((int32_t)(startSeq - oldestSeq) < 0) {
+    effectiveStart = oldestSeq;
+  }
+  int32_t availSigned = (int32_t)(totalPushed_ - effectiveStart);
+  if (availSigned <= 0) {
+    return 0;
+  }
+  size_t avail = (size_t)availSigned;
+  size_t toCopy = (avail < maxCount) ? avail : maxCount;
+  size_t offsetInRing = (size_t)(effectiveStart - oldestSeq);
+  return copyOldest(offsetInRing, out, toCopy);
+}
+
 size_t BlackboxRingBuffer::copySessionWindow(size_t maxRecords, size_t offset,
                                              BlackboxRecord* out, size_t maxCount) const {
   if (storage_ == nullptr || out == nullptr || maxCount == 0 || maxRecords == 0) {
@@ -64,6 +90,14 @@ size_t BlackboxRingBuffer::copySessionWindow(size_t maxRecords, size_t offset,
 
 void BlackboxRingBuffer::markSessionFlushed() {
   sessionStartSeq_ = totalPushed_;
+}
+
+void BlackboxRingBuffer::markSessionFlushedUpTo(uint32_t endSeq) {
+  if ((int32_t)(endSeq - totalPushed_) > 0) {
+    sessionStartSeq_ = totalPushed_;
+  } else if ((int32_t)(endSeq - sessionStartSeq_) > 0) {
+    sessionStartSeq_ = endSeq;
+  }
 }
 
 bool BlackboxRingBuffer::shouldRecordTick(bool armed, bool moving, uint8_t fault,
@@ -249,4 +283,182 @@ size_t blackboxPlanEvictions(const BlackboxFileEntry* sortedAsc,
     evictCount++;
   }
   return evictCount;
+}
+
+uint32_t blackboxCrc32Update(uint32_t crc, const uint8_t* data, size_t len) {
+  if (data == nullptr || len == 0) return crc;
+  for (size_t i = 0; i < len; ++i) {
+    crc ^= data[i];
+    for (int bit = 0; bit < 8; ++bit) {
+      uint32_t mask = (uint32_t)(-(int32_t)(crc & 1U));
+      crc = (crc >> 1) ^ (0xEDB88320U & mask);
+    }
+  }
+  return crc;
+}
+
+size_t blackboxBase64Encode(const uint8_t* in, size_t inLen, char* out, size_t outSize) {
+  static constexpr char kAlphabet[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  if (out == nullptr || outSize == 0) return 0;
+  size_t needed = ((inLen + 2U) / 3U) * 4U;
+  if (needed + 1U > outSize) {
+    out[0] = '\0';
+    return 0;
+  }
+  if (in == nullptr && inLen > 0) {
+    out[0] = '\0';
+    return 0;
+  }
+  size_t o = 0;
+  size_t i = 0;
+  while (i < inLen) {
+    uint32_t a = in[i++];
+    bool hasB = (i < inLen);
+    uint32_t b = hasB ? in[i++] : 0U;
+    bool hasC = (i < inLen);
+    uint32_t c = hasC ? in[i++] : 0U;
+    uint32_t triple = (a << 16) | (b << 8) | c;
+    out[o++] = kAlphabet[(triple >> 18) & 0x3FU];
+    out[o++] = kAlphabet[(triple >> 12) & 0x3FU];
+    out[o++] = hasB ? kAlphabet[(triple >> 6) & 0x3FU] : '=';
+    out[o++] = hasC ? kAlphabet[triple & 0x3FU] : '=';
+  }
+  out[o] = '\0';
+  return o;
+}
+
+namespace {
+bool isSpaceChar(char c) {
+  return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+void copyTrimmedCmd(const char* src, char* dst, size_t dstSize) {
+  if (dst == nullptr || dstSize == 0) return;
+  dst[0] = '\0';
+  if (src == nullptr) return;
+  while (*src && isSpaceChar(*src)) ++src;
+  size_t len = std::strlen(src);
+  while (len > 0 && isSpaceChar(src[len - 1])) --len;
+  if (len >= dstSize) len = dstSize - 1;
+  std::memcpy(dst, src, len);
+  dst[len] = '\0';
+}
+}  // namespace
+
+BlackboxSerialCmd blackboxParseSerialCmd(const char* line) {
+  BlackboxSerialCmd cmd;
+  char buf[128];
+  copyTrimmedCmd(line, buf, sizeof(buf));
+  if (buf[0] == '\0') {
+    cmd.type = BlackboxSerialCmdType::kNone;
+    return cmd;
+  }
+  if (std::strncmp(buf, "BBX", 3) != 0 || (buf[3] != '\0' && !isSpaceChar(buf[3]))) {
+    cmd.type = BlackboxSerialCmdType::kNone;
+    return cmd;
+  }
+  const char* p = buf + 3;
+  while (*p && isSpaceChar(*p)) ++p;
+  if (*p == '\0') {
+    cmd.type = BlackboxSerialCmdType::kInvalid;
+    return cmd;
+  }
+  if (std::strcmp(p, "PING") == 0) {
+    cmd.type = BlackboxSerialCmdType::kPing;
+    return cmd;
+  }
+  if (std::strcmp(p, "STATUS") == 0) {
+    cmd.type = BlackboxSerialCmdType::kStatus;
+    return cmd;
+  }
+  if (std::strcmp(p, "LIVE") == 0) {
+    cmd.type = BlackboxSerialCmdType::kLive;
+    return cmd;
+  }
+  if (std::strcmp(p, "EVENTS") == 0) {
+    cmd.type = BlackboxSerialCmdType::kEvents;
+    return cmd;
+  }
+  if (std::strcmp(p, "FLUSH") == 0) {
+    cmd.type = BlackboxSerialCmdType::kFlush;
+    return cmd;
+  }
+  if (std::strcmp(p, "CLEAR") == 0) {
+    cmd.type = BlackboxSerialCmdType::kClear;
+    return cmd;
+  }
+  if (std::strcmp(p, "PURGE") == 0) {
+    cmd.type = BlackboxSerialCmdType::kPurge;
+    return cmd;
+  }
+  if (std::strncmp(p, "GET", 3) == 0 && isSpaceChar(p[3])) {
+    const char* arg = p + 3;
+    while (*arg && isSpaceChar(*arg)) ++arg;
+    uint32_t runId = 0;
+    if (blackboxParseRunFilename(arg, runId)) {
+      cmd.type = BlackboxSerialCmdType::kGet;
+      cmd.runId = runId;
+    } else {
+      cmd.type = BlackboxSerialCmdType::kInvalid;
+    }
+    return cmd;
+  }
+  if (std::strncmp(p, "READ", 4) == 0 && isSpaceChar(p[4])) {
+    const char* arg = p + 4;
+    while (*arg && isSpaceChar(*arg)) ++arg;
+    char fname[32] = {};
+    size_t flen = 0;
+    while (*arg && !isSpaceChar(*arg) && flen + 1 < sizeof(fname)) {
+      fname[flen++] = *arg++;
+    }
+    fname[flen] = '\0';
+    uint32_t runId = 0;
+    if (!blackboxParseRunFilename(fname, runId)) {
+      cmd.type = BlackboxSerialCmdType::kInvalid;
+      return cmd;
+    }
+    while (*arg && isSpaceChar(*arg)) ++arg;
+    if (*arg < '0' || *arg > '9') {
+      cmd.type = BlackboxSerialCmdType::kInvalid;
+      return cmd;
+    }
+    char* endOff = nullptr;
+    unsigned long offVal = std::strtoul(arg, &endOff, 10);
+    if (endOff == arg || !isSpaceChar(*endOff)) {
+      cmd.type = BlackboxSerialCmdType::kInvalid;
+      return cmd;
+    }
+    arg = endOff;
+    while (*arg && isSpaceChar(*arg)) ++arg;
+    if (*arg < '0' || *arg > '9') {
+      cmd.type = BlackboxSerialCmdType::kInvalid;
+      return cmd;
+    }
+    char* endLen = nullptr;
+    unsigned long lenVal = std::strtoul(arg, &endLen, 10);
+    if (endLen == arg || *endLen != '\0' || lenVal < 1UL || lenVal > 16384UL) {
+      cmd.type = BlackboxSerialCmdType::kInvalid;
+      return cmd;
+    }
+    cmd.type = BlackboxSerialCmdType::kRead;
+    cmd.runId = runId;
+    cmd.offset = (uint32_t)offVal;
+    cmd.length = (uint32_t)lenVal;
+    return cmd;
+  }
+  if (std::strncmp(p, "DELETE", 6) == 0 && isSpaceChar(p[6])) {
+    const char* arg = p + 6;
+    while (*arg && isSpaceChar(*arg)) ++arg;
+    uint32_t runId = 0;
+    if (blackboxParseRunFilename(arg, runId)) {
+      cmd.type = BlackboxSerialCmdType::kDelete;
+      cmd.runId = runId;
+    } else {
+      cmd.type = BlackboxSerialCmdType::kInvalid;
+    }
+    return cmd;
+  }
+  cmd.type = BlackboxSerialCmdType::kInvalid;
+  return cmd;
 }

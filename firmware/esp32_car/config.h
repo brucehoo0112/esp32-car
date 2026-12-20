@@ -50,8 +50,13 @@
 #define PIN_DRV_UART_RX            18
 #define DRV_UART_BAUD              115200
 #define DRV_MTEP_TIMEOUT_MS        500     // 超过 500ms 未收到驱动板 $MTEP 回包时自动重发 $upload:0,1,0#
-// ESP32 侧受控起转死区补偿（约 33.3%/3600），驱动板侧保持 $deadzone:0# 防止双重叠加越过安全上限
-#define YAHBOOM_DEADZONE_PWM       1200
+// ESP32 侧受控起转死区补偿（驱动板侧保持 $deadzone:0# 防止双重叠加越过安全上限）
+// 逐轮标定数组 (0=FL/M1, 1=FR/M2, 2=RL/M3, 3=RR/M4，依据实车狂暴+经济双段回归截距留 ~60 PWM 防蹿车余量)
+#define YAHBOOM_DEADZONE_PWM       1250
+#define YAHBOOM_DEADZONE_PWM_FL    1510
+#define YAHBOOM_DEADZONE_PWM_FR    1680
+#define YAHBOOM_DEADZONE_PWM_RL    1660
+#define YAHBOOM_DEADZONE_PWM_RR    1380
 
 // 轮序: 0=FL(M1 左前), 1=FR(M2 右前), 2=RL(M3 左后), 3=RR(M4 右后)
 // 装车极性校准（Stage 3 架空校准时，若某轮转向或编码器正负相反则改为 -1）
@@ -102,11 +107,11 @@
 #define REVERSAL_HOLD_CYCLES       3       // 换向强制零激励/制动最少保持 3 周期 (60ms)
 #define REVERSAL_SAFE_MPS          0.08f   // 实测轮速降至 0.08 m/s 以下才允许施加反向驱动
 
-// 四轮独立速度闭环 PI + 前馈参数
-#define PID_KFF                    0.82f
-#define PID_KP                     0.50f
-#define PID_KI                     1.50f
-#define PID_INT_LIMIT              0.32f
+// 四轮独立速度闭环 PI + 前馈参数（第三轮收官定型：狂暴高速段 RMSE 0.045~0.060 m/s，偏置 ±0.001 m/s）
+#define PID_KFF                    0.70f
+#define PID_KP                     0.60f
+#define PID_KI                     2.00f
+#define PID_INT_LIMIT              0.35f
 
 // 三重电机故障锁死保护（160ms 滑动窗口相对速度判据，免疫微速爬行误报与编码器边界抖动）
 #define STALL_WINDOW_CYCLES        8       // 8 周期 (160ms) 滑动窗口
@@ -158,5 +163,5 @@
 #define BLACKBOX_MAX_SESSION_BYTES      (1 * 1024 * 1024)  // 单文件上限 1MB (~4.1min 50Hz 最新窗口)
 #define BLACKBOX_MIN_FREE_RESERVE_BYTES (512 * 1024)       // 额外保留 512KB 物理空闲安全垫
 #define BLACKBOX_MIN_AUTO_FLUSH_RECORDS 25                 // 少于 25 帧 (<0.5s) 不产生垃圾碎片文件
-#define BLACKBOX_IDLE_FLUSH_HOLD_MS     2000               // 停稳满 2 秒触发自动落盘
+#define BLACKBOX_IDLE_FLUSH_HOLD_MS     3000               // 四轮静止且指令归零满 3 秒触发自动落盘（无需急停或断 App）
 #define BLACKBOX_FLUSH_COOLDOWN_MS      5000               // 两次自动落盘最小间隔 5 秒

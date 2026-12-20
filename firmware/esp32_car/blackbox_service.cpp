@@ -1,6 +1,7 @@
 #include "blackbox_service.h"
 #include "config.h"
 #include "motor.h"
+#include "peripherals.h"
 
 #if ENABLE_BLACKBOX_LOG == 1
 #include <FFat.h>
@@ -10,6 +11,16 @@
 #include <esp_http_server.h>
 #include <vector>
 
+#if defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT && defined(ARDUINO_USB_MODE) && ARDUINO_USB_MODE
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wvolatile"
+#include <hal/usb_serial_jtag_ll.h>
+#pragma GCC diagnostic pop
+#define BBX_USE_HWCDC_LL_RX 1
+#else
+#define BBX_USE_HWCDC_LL_RX 0
+#endif
+
 namespace {
 
 constexpr const char* kLogDir     = "/logs";
@@ -18,7 +29,9 @@ constexpr const char* kTmpLogPath = "/logs/.writing.tmp";
 portMUX_TYPE      g_bbMux         = portMUX_INITIALIZER_UNLOCKED;
 SemaphoreHandle_t g_flashMutex    = nullptr;
 TaskHandle_t      g_flushTask     = nullptr;
+TaskHandle_t      g_serialTask    = nullptr;
 httpd_handle_t    g_logHttpd      = nullptr;
+volatile bool     g_serialExportBusy = false;
 
 BlackboxRecord*   g_ringStorage   = nullptr;
 size_t            g_ringCapacity  = 0;
@@ -58,7 +71,7 @@ BlackboxFileHeader makeFileHeader(uint32_t recordCount, uint32_t startTsMs, uint
 }
 
 bool isChassisIdleSafe() {
-  return !motorIsArmed() && !motorIsMoving();
+  return motorIsStationary();
 }
 
 std::vector<BlackboxFileEntry> scanSortedFlashFiles(uint32_t* outTotalBytes = nullptr) {
@@ -137,8 +150,13 @@ bool flushSessionToFlashInternal(bool isAuto, char* outMsg, size_t outMsgSize) {
   }
 
   size_t pending = 0;
+  size_t targetCount = 0;
+  uint32_t startSeq = 0;
+  const size_t maxWindow = BLACKBOX_MAX_SESSION_BYTES / sizeof(BlackboxRecord);
   portENTER_CRITICAL(&g_bbMux);
   pending = g_ring.pendingSessionCount();
+  targetCount = (pending > maxWindow) ? maxWindow : pending;
+  startSeq = g_ring.sessionWindowStartSeq(targetCount);
   portEXIT_CRITICAL(&g_bbMux);
 
   if (isAuto && pending < BLACKBOX_MIN_AUTO_FLUSH_RECORDS) {
@@ -150,8 +168,6 @@ bool flushSessionToFlashInternal(bool isAuto, char* outMsg, size_t outMsgSize) {
     return false;
   }
 
-  const size_t maxWindow = BLACKBOX_MAX_SESSION_BYTES / sizeof(BlackboxRecord);
-  const size_t targetCount = (pending > maxWindow) ? maxWindow : pending;
   const uint32_t incomingBytes =
       (uint32_t)(sizeof(BlackboxFileHeader) + targetCount * sizeof(BlackboxRecord));
 
@@ -171,12 +187,12 @@ bool flushSessionToFlashInternal(bool isAuto, char* outMsg, size_t outMsgSize) {
     return false;
   }
 
-  // 先预读首尾时间戳用于填充文件头
+  // 先预读固定序列号窗口的首尾时间戳用于填充文件头
   BlackboxRecord firstRec = {};
   BlackboxRecord lastRec  = {};
   portENTER_CRITICAL(&g_bbMux);
-  g_ring.copySessionWindow(targetCount, 0, &firstRec, 1);
-  g_ring.copySessionWindow(targetCount, targetCount - 1, &lastRec, 1);
+  g_ring.copyFromSeq(startSeq, &firstRec, 1);
+  g_ring.copyFromSeq(startSeq + (uint32_t)(targetCount - 1), &lastRec, 1);
   portEXIT_CRITICAL(&g_bbMux);
 
   File f = FFat.open(kTmpLogPath, FILE_WRITE);
@@ -189,17 +205,25 @@ bool flushSessionToFlashInternal(bool isAuto, char* outMsg, size_t outMsgSize) {
   BlackboxFileHeader hdr = makeFileHeader((uint32_t)targetCount, firstRec.tsMs, lastRec.tsMs);
   bool writeOk = (f.write((const uint8_t*)&hdr, sizeof(hdr)) == sizeof(hdr));
 
-  constexpr size_t kChunkRecords = 16;  // 16 * 84 = 1344 字节，避免占用过多任务栈
-  BlackboxRecord chunk[kChunkRecords];
+  // 大块整簇写盘：堆申请 192 帧 (~16KB) 缓冲大幅减少 FAT 写放大，失败回退栈上 16 帧缓冲
+  constexpr size_t kFastChunkRecords = 192;
+  constexpr size_t kFallbackChunkRecords = 16;
+  BlackboxRecord* heapChunk = (BlackboxRecord*)malloc(kFastChunkRecords * sizeof(BlackboxRecord));
+  BlackboxRecord fallbackChunk[kFallbackChunkRecords];
+  BlackboxRecord* chunk = (heapChunk != nullptr) ? heapChunk : fallbackChunk;
+  const size_t chunkCap = (heapChunk != nullptr) ? kFastChunkRecords : kFallbackChunkRecords;
+
   size_t offset = 0;
   while (writeOk && offset < targetCount) {
     if (!isChassisIdleSafe()) {
       writeOk = false;
       break;
     }
+    size_t remain = targetCount - offset;
+    size_t want = (remain < chunkCap) ? remain : chunkCap;
     size_t got = 0;
     portENTER_CRITICAL(&g_bbMux);
-    got = g_ring.copySessionWindow(targetCount, offset, chunk, kChunkRecords);
+    got = g_ring.copyFromSeq(startSeq + (uint32_t)offset, chunk, want);
     portEXIT_CRITICAL(&g_bbMux);
     if (got == 0) break;
 
@@ -209,9 +233,12 @@ bool flushSessionToFlashInternal(bool isAuto, char* outMsg, size_t outMsgSize) {
       break;
     }
     offset += got;
-    vTaskDelay(pdMS_TO_TICKS(5));  // 让出总线与调度权
+    vTaskDelay(1);  // 让出调度权，保持低延迟控车响应
   }
   f.close();
+  if (heapChunk != nullptr) {
+    free(heapChunk);
+  }
 
   if (!writeOk || offset != targetCount) {
     FFat.remove(kTmpLogPath);
@@ -234,7 +261,7 @@ bool flushSessionToFlashInternal(bool isAuto, char* outMsg, size_t outMsgSize) {
   }
 
   portENTER_CRITICAL(&g_bbMux);
-  g_ring.markSessionFlushed();
+  g_ring.markSessionFlushedUpTo(startSeq + (uint32_t)targetCount);
   portEXIT_CRITICAL(&g_bbMux);
 
   xSemaphoreGive(g_flashMutex);
@@ -242,6 +269,7 @@ bool flushSessionToFlashInternal(bool isAuto, char* outMsg, size_t outMsgSize) {
   Serial.printf("[黑匣子] 已保存 %s (%lu 帧, %.1f KB)\n",
                 finalPath, (unsigned long)targetCount, incomingBytes / 1024.0f);
   blackboxLogEvent(millis(), "BBX", finalPath);
+  buzzerNotifyShortPip(60);
   if (outMsg) {
     snprintf(outMsg, outMsgSize, "已保存 run_%04lu.bbl (%lu 帧)",
              (unsigned long)runId, (unsigned long)targetCount);
@@ -352,7 +380,7 @@ esp_err_t handleIndex(httpd_req_t* req) {
   return httpd_resp_send(req, kIndexHtml, HTTPD_RESP_USE_STRLEN);
 }
 
-esp_err_t handleStatus(httpd_req_t* req) {
+String buildStatusJson() {
   MotorTelemetry mt;
   motorGetTelemetry(mt);
 
@@ -412,7 +440,11 @@ esp_err_t handleStatus(httpd_req_t* req) {
     json += "}";
   }
   json += "]}";
+  return json;
+}
 
+esp_err_t handleStatus(httpd_req_t* req) {
+  String json = buildStatusJson();
   httpd_resp_set_type(req, "application/json; charset=utf-8");
   return httpd_resp_send(req, json.c_str(), json.length());
 }
@@ -571,7 +603,7 @@ esp_err_t handleFileDownload(httpd_req_t* req) {
 
 esp_err_t handleFlush(httpd_req_t* req) {
   if (!isChassisIdleSafe()) {
-    return sendJsonError(req, "409 Conflict", "车辆未停稳 (ARMED/运动中)，禁止写 Flash");
+    return sendJsonError(req, "409 Conflict", "车辆未停稳（运动中或有摇杆输入），禁止写 Flash");
   }
   char msg[96];
   bool ok = flushSessionToFlashInternal(false, msg, sizeof(msg));
@@ -615,15 +647,18 @@ esp_err_t handleDeleteFile(httpd_req_t* req) {
   return httpd_resp_send(req, ok ? "已删除指定日志文件" : "文件不存在", HTTPD_RESP_USE_STRLEN);
 }
 
-esp_err_t handlePurgeFlash(httpd_req_t* req) {
+bool purgeFlashFilesInternal(char* outMsg, size_t outMsgSize) {
   if (!isChassisIdleSafe()) {
-    return sendJsonError(req, "409 Conflict", "车辆未停稳，禁止清空 Flash 历史日志");
+    if (outMsg) snprintf(outMsg, outMsgSize, "车辆未停稳，禁止清空 Flash 历史日志");
+    return false;
   }
   if (!g_ffatReady) {
-    return sendJsonError(req, "503 Service Unavailable", "FFat 未就绪");
+    if (outMsg) snprintf(outMsg, outMsgSize, "FFat 未就绪");
+    return false;
   }
   if (xSemaphoreTake(g_flashMutex, pdMS_TO_TICKS(2000)) != pdTRUE) {
-    return sendJsonError(req, "503 Service Unavailable", "Flash 正忙");
+    if (outMsg) snprintf(outMsg, outMsgSize, "Flash 正忙");
+    return false;
   }
   auto files = scanSortedFlashFiles();
   for (const auto& f : files) {
@@ -634,12 +669,425 @@ esp_err_t handlePurgeFlash(httpd_req_t* req) {
   if (FFat.exists(kTmpLogPath)) {
     FFat.remove(kTmpLogPath);
   }
+  g_nextRunId = 1;
   xSemaphoreGive(g_flashMutex);
+  if (outMsg) {
+    snprintf(outMsg, outMsgSize, "已清空全部 %u 个 Flash 历史日志文件，编号重置为 run_0001.bbl",
+             (unsigned)files.size());
+  }
+  return true;
+}
 
-  char msg[64];
-  snprintf(msg, sizeof(msg), "已清空全部 %u 个 Flash 历史日志文件", (unsigned)files.size());
+esp_err_t handlePurgeFlash(httpd_req_t* req) {
+  char msg[96];
+  bool ok = purgeFlashFilesInternal(msg, sizeof(msg));
+  httpd_resp_set_status(req, ok ? "200 OK" : "409 Conflict");
   httpd_resp_set_type(req, "text/plain; charset=utf-8");
   return httpd_resp_send(req, msg, HTTPD_RESP_USE_STRLEN);
+}
+
+// ======================== Core 0 原生 USB 串口导出服务 ========================
+void serialWriteAll(const uint8_t* data, size_t len) {
+  if (data == nullptr || len == 0) return;
+  size_t off = 0;
+  uint32_t startMs = millis();
+  while (off < len) {
+    size_t n = Serial.write(data + off, len - off);
+    if (n > 0) {
+      off += n;
+    } else {
+      if ((int32_t)(millis() - startMs) > 1000) break;
+      vTaskDelay(1);
+    }
+  }
+}
+
+struct SerialB64Streamer {
+  static constexpr size_t kChunkRaw = 96;  // 96B -> 128 chars Base64
+  uint8_t  pending[kChunkRaw];
+  size_t   pendingLen = 0;
+  uint32_t crc        = 0xFFFFFFFFU;
+  uint32_t linesSent  = 0;
+
+  void begin(const char* name, size_t totalBytes) {
+    g_serialExportBusy = true;
+    pendingLen = 0;
+    crc = 0xFFFFFFFFU;
+    linesSent = 0;
+    char line[128];
+    int n = snprintf(line, sizeof(line), "@@BBX_BEGIN %s %lu\n", name, (unsigned long)totalBytes);
+    if (n > 0) {
+      serialWriteAll((const uint8_t*)line, (size_t)n);
+    }
+  }
+
+  void flushPending() {
+    if (pendingLen == 0) return;
+    char line[160];
+    memcpy(line, "@@BBX_DATA ", 11);
+    size_t b64Len = blackboxBase64Encode(pending, pendingLen, line + 11, sizeof(line) - 12);
+    if (b64Len > 0) {
+      size_t totalLen = 12 + b64Len;
+      line[11 + b64Len] = '\n';
+      // 流控：等待 HWCDC 发送缓冲有足够余量再入队，杜绝大文件高速导出触发背压丢字节
+      uint32_t waitStart = millis();
+      while (Serial.availableForWrite() < (int)totalLen) {
+        if ((int32_t)(millis() - waitStart) > 500) break;
+        vTaskDelay(1);
+      }
+      serialWriteAll((const uint8_t*)line, totalLen);
+      linesSent++;
+      if ((linesSent % 4U) == 0U) {
+        vTaskDelay(1);
+      }
+    }
+    pendingLen = 0;
+  }
+
+  void feed(const uint8_t* data, size_t len) {
+    if (data == nullptr || len == 0) return;
+    crc = blackboxCrc32Update(crc, data, len);
+    size_t off = 0;
+    while (off < len) {
+      size_t space = kChunkRaw - pendingLen;
+      size_t take = ((len - off) < space) ? (len - off) : space;
+      memcpy(pending + pendingLen, data + off, take);
+      pendingLen += take;
+      off += take;
+      if (pendingLen == kChunkRaw) {
+        flushPending();
+      }
+    }
+  }
+
+  void end() {
+    flushPending();
+    uint32_t finalCrc = blackboxCrc32Final(crc);
+    char line[64];
+    int n = snprintf(line, sizeof(line), "@@BBX_END %08lx\n", (unsigned long)finalCrc);
+    if (n > 0) {
+      serialWriteAll((const uint8_t*)line, (size_t)n);
+    }
+    g_serialExportBusy = false;
+  }
+};
+
+void serialHandleLive() {
+  size_t totalCount = 0;
+  BlackboxRecord firstRec = {}, lastRec = {};
+  portENTER_CRITICAL(&g_bbMux);
+  totalCount = g_ring.count();
+  if (totalCount > 0) {
+    g_ring.copyOldest(0, &firstRec, 1);
+    g_ring.copyOldest(totalCount - 1, &lastRec, 1);
+  }
+  portEXIT_CRITICAL(&g_bbMux);
+
+  size_t totalBytes = sizeof(BlackboxFileHeader) + totalCount * sizeof(BlackboxRecord);
+  BlackboxFileHeader hdr = makeFileHeader((uint32_t)totalCount, firstRec.tsMs, lastRec.tsMs);
+
+  SerialB64Streamer st;
+  st.begin("live.bbl", totalBytes);
+  st.feed((const uint8_t*)&hdr, sizeof(hdr));
+
+  constexpr size_t kBatch = 16;
+  BlackboxRecord batch[kBatch];
+  size_t offset = 0;
+  while (offset < totalCount) {
+    size_t remain = totalCount - offset;
+    size_t want = (remain < kBatch) ? remain : kBatch;
+    size_t got = 0;
+    portENTER_CRITICAL(&g_bbMux);
+    got = g_ring.copyOldest(offset, batch, want);
+    portEXIT_CRITICAL(&g_bbMux);
+    if (got == 0) break;
+    st.feed((const uint8_t*)batch, got * sizeof(BlackboxRecord));
+    offset += got;
+  }
+  st.end();
+}
+
+void serialHandleGet(uint32_t runId) {
+  if (!g_ffatReady) {
+    Serial.println("@@BBX_ERR FFat 未就绪");
+    return;
+  }
+  char name[24];
+  snprintf(name, sizeof(name), "run_%04lu.bbl", (unsigned long)runId);
+  char path[40];
+  formatRunPath(runId, path, sizeof(path));
+
+  if (xSemaphoreTake(g_flashMutex, pdMS_TO_TICKS(1500)) != pdTRUE) {
+    Serial.println("@@BBX_ERR Flash 正忙");
+    return;
+  }
+  File f = FFat.open(path, FILE_READ);
+  if (!f) {
+    xSemaphoreGive(g_flashMutex);
+    Serial.println("@@BBX_ERR 文件不存在");
+    return;
+  }
+  size_t fileSize = (size_t)f.size();
+  SerialB64Streamer st;
+  st.begin(name, fileSize);
+  uint8_t buf[SerialB64Streamer::kChunkRaw];
+  while (f.available() > 0) {
+    int n = f.read(buf, sizeof(buf));
+    if (n <= 0) break;
+    st.feed(buf, (size_t)n);
+  }
+  st.end();
+  f.close();
+  xSemaphoreGive(g_flashMutex);
+}
+
+void serialHandleRead(uint32_t runId, uint32_t offset, uint32_t length) {
+  if (!g_ffatReady) {
+    Serial.println("@@BBX_ERR FFat 未就绪");
+    return;
+  }
+  char name[24];
+  snprintf(name, sizeof(name), "run_%04lu.bbl", (unsigned long)runId);
+  char path[40];
+  formatRunPath(runId, path, sizeof(path));
+
+  if (xSemaphoreTake(g_flashMutex, pdMS_TO_TICKS(1500)) != pdTRUE) {
+    Serial.println("@@BBX_ERR Flash 正忙");
+    return;
+  }
+  File f = FFat.open(path, FILE_READ);
+  if (!f) {
+    xSemaphoreGive(g_flashMutex);
+    Serial.println("@@BBX_ERR 文件不存在");
+    return;
+  }
+  uint32_t fileSize = (uint32_t)f.size();
+  uint32_t actualLen = (offset >= fileSize) ? 0U
+                       : (((fileSize - offset) < length) ? (fileSize - offset) : length);
+  SerialB64Streamer st;
+  st.begin(name, actualLen);
+  if (actualLen > 0 && f.seek(offset)) {
+    uint32_t rem = actualLen;
+    uint8_t buf[SerialB64Streamer::kChunkRaw];
+    while (rem > 0) {
+      size_t want = (rem < sizeof(buf)) ? (size_t)rem : sizeof(buf);
+      int n = f.read(buf, want);
+      if (n <= 0) break;
+      st.feed(buf, (size_t)n);
+      rem -= (uint32_t)n;
+    }
+  }
+  st.end();
+  f.close();
+  xSemaphoreGive(g_flashMutex);
+}
+
+void serialHandleEvents() {
+  char* out = (char*)malloc(BLACKBOX_TEXT_RING_BYTES + 1);
+  if (!out) {
+    Serial.println("@@BBX_ERR Out of memory");
+    return;
+  }
+  size_t len = 0;
+  portENTER_CRITICAL(&g_bbMux);
+  len = g_textRing.copyOrdered(out, BLACKBOX_TEXT_RING_BYTES + 1);
+  portEXIT_CRITICAL(&g_bbMux);
+
+  SerialB64Streamer st;
+  st.begin("events.txt", len);
+  st.feed((const uint8_t*)out, len);
+  st.end();
+  free(out);
+}
+
+void processSerialLine(const char* line) {
+  BlackboxSerialCmd cmd = blackboxParseSerialCmd(line);
+  switch (cmd.type) {
+    case BlackboxSerialCmdType::kNone:
+      return;
+    case BlackboxSerialCmdType::kPing:
+      Serial.println("@@BBX_PONG");
+      return;
+    case BlackboxSerialCmdType::kStatus: {
+      String json = buildStatusJson();
+      Serial.print("@@BBX_JSON ");
+      Serial.println(json);
+      return;
+    }
+    case BlackboxSerialCmdType::kLive:
+      serialHandleLive();
+      return;
+    case BlackboxSerialCmdType::kGet:
+      serialHandleGet(cmd.runId);
+      return;
+    case BlackboxSerialCmdType::kRead:
+      serialHandleRead(cmd.runId, cmd.offset, cmd.length);
+      return;
+    case BlackboxSerialCmdType::kEvents:
+      serialHandleEvents();
+      return;
+    case BlackboxSerialCmdType::kFlush: {
+      if (!isChassisIdleSafe()) {
+        Serial.println("@@BBX_ERR 车辆未停稳（运动中或有摇杆输入），禁止写 Flash");
+        return;
+      }
+      char msg[96];
+      bool ok = flushSessionToFlashInternal(false, msg, sizeof(msg));
+      Serial.printf("%s %s\n", ok ? "@@BBX_OK" : "@@BBX_ERR", msg);
+      return;
+    }
+    case BlackboxSerialCmdType::kClear:
+      portENTER_CRITICAL(&g_bbMux);
+      g_ring.clear();
+      g_textRing.clear();
+      portEXIT_CRITICAL(&g_bbMux);
+      Serial.println("@@BBX_OK 已清空 PSRAM 实时缓冲与事件日志");
+      return;
+    case BlackboxSerialCmdType::kDelete: {
+      if (!isChassisIdleSafe()) {
+        Serial.println("@@BBX_ERR 车辆未停稳，禁止删除 Flash 日志");
+        return;
+      }
+      if (!g_ffatReady) {
+        Serial.println("@@BBX_ERR FFat 未就绪");
+        return;
+      }
+      char path[40];
+      formatRunPath(cmd.runId, path, sizeof(path));
+      if (xSemaphoreTake(g_flashMutex, pdMS_TO_TICKS(1500)) != pdTRUE) {
+        Serial.println("@@BBX_ERR Flash 正忙");
+        return;
+      }
+      bool ok = FFat.exists(path) && FFat.remove(path);
+      xSemaphoreGive(g_flashMutex);
+      Serial.println(ok ? "@@BBX_OK 已删除指定日志文件" : "@@BBX_ERR 文件不存在");
+      return;
+    }
+    case BlackboxSerialCmdType::kPurge: {
+      char msg[96];
+      bool ok = purgeFlashFilesInternal(msg, sizeof(msg));
+      Serial.printf("%s %s\n", ok ? "@@BBX_OK" : "@@BBX_ERR", msg);
+      return;
+    }
+    case BlackboxSerialCmdType::kInvalid:
+    default:
+      Serial.println("@@BBX_ERR 无效命令（支持 PING/STATUS/LIVE/GET/EVENTS/FLUSH/CLEAR/DELETE/PURGE）");
+      return;
+  }
+}
+
+void blackboxSerialTask(void* pv) {
+  (void)pv;
+  char line[128];
+  size_t lineLen = 0;
+  bool overflow = false;
+
+  auto feedByte = [&](uint8_t c) {
+    if (c == '\r' || c == '\n') {
+      if (!overflow && lineLen > 0) {
+        line[lineLen] = '\0';
+        processSerialLine(line);
+      }
+      lineLen = 0;
+      overflow = false;
+    } else if (!overflow) {
+      if (lineLen + 1 < sizeof(line)) {
+        line[lineLen++] = (char)c;
+      } else {
+        overflow = true;
+      }
+    }
+  };
+
+#if BBX_USE_HWCDC_LL_RX == 1
+  // USB_UART_CHIP_RESET 不复位 USB-Serial/JTAG 外设，先排空残留的硬件 RX FIFO
+  while (usb_serial_jtag_ll_rxfifo_data_available()) {
+    uint8_t drain[64];
+    if (usb_serial_jtag_ll_read_rxfifo(drain, sizeof(drain)) == 0) break;
+  }
+#endif
+  while (Serial.available() > 0) {
+    (void)Serial.read();
+  }
+  Serial.println("[黑匣子] BlackboxSerial Core 0 接收任务已启动");
+
+  while (true) {
+    bool gotAny = false;
+    while (Serial.available() > 0) {
+      int c = Serial.read();
+      if (c < 0) break;
+      gotAny = true;
+      feedByte((uint8_t)c);
+    }
+#if BBX_USE_HWCDC_LL_RX == 1
+    // 兜底直接轮询硬件 RX FIFO，避免 HWCDC 错过 OUT_RECV_PKT 边沿导致收不到指令
+    while (usb_serial_jtag_ll_rxfifo_data_available()) {
+      uint8_t raw[64];
+      uint32_t n = usb_serial_jtag_ll_read_rxfifo(raw, sizeof(raw));
+      if (n == 0) break;
+      gotAny = true;
+      for (uint32_t i = 0; i < n; ++i) {
+        feedByte(raw[i]);
+      }
+    }
+#endif
+    if (!gotAny) {
+      vTaskDelay(pdMS_TO_TICKS(15));
+    }
+  }
+}
+
+// 开机抢救因写盘途中突然断电遗留的 .writing.tmp 文件
+void recoverInterruptedTmpFile() {
+  if (!FFat.exists(kTmpLogPath)) return;
+  File f = FFat.open(kTmpLogPath, "r+");
+  if (!f) {
+    FFat.remove(kTmpLogPath);
+    return;
+  }
+  size_t fsz = (size_t)f.size();
+  BlackboxFileHeader hdr;
+  if (fsz < sizeof(BlackboxFileHeader) ||
+      f.read((uint8_t*)&hdr, sizeof(hdr)) != sizeof(hdr) ||
+      memcmp(hdr.magic, "BBL1", 4) != 0 ||
+      hdr.recordSize != sizeof(BlackboxRecord)) {
+    f.close();
+    FFat.remove(kTmpLogPath);
+    Serial.println("[黑匣子] 清理损坏的临时日志文件");
+    return;
+  }
+  size_t fullRecsOnDisk = (fsz - sizeof(BlackboxFileHeader)) / sizeof(BlackboxRecord);
+  size_t actualRecs = (fullRecsOnDisk < hdr.recordCount) ? fullRecsOnDisk : hdr.recordCount;
+  if (actualRecs < BLACKBOX_MIN_AUTO_FLUSH_RECORDS) {
+    f.close();
+    FFat.remove(kTmpLogPath);
+    Serial.println("[黑匣子] 临时日志文件帧数过少，已清理");
+    return;
+  }
+  BlackboxRecord lastRec = {};
+  size_t lastOff = sizeof(BlackboxFileHeader) + (actualRecs - 1) * sizeof(BlackboxRecord);
+  if (f.seek(lastOff) && f.read((uint8_t*)&lastRec, sizeof(lastRec)) == sizeof(lastRec)) {
+    hdr.recordCount = (uint32_t)actualRecs;
+    hdr.endTsMs = lastRec.tsMs;
+    if (f.seek(0)) {
+      f.write((const uint8_t*)&hdr, sizeof(hdr));
+    }
+  }
+  f.close();
+
+  char finalPath[40];
+  uint32_t runId = g_nextRunId++;
+  formatRunPath(runId, finalPath, sizeof(finalPath));
+  if (FFat.exists(finalPath)) {
+    FFat.remove(finalPath);
+  }
+  if (FFat.rename(kTmpLogPath, finalPath)) {
+    Serial.printf("[黑匣子] 已抢救上次断电未完成的日志: %s (%lu 帧)\n",
+                  finalPath, (unsigned long)actualRecs);
+  } else {
+    FFat.remove(kTmpLogPath);
+    Serial.println("[黑匣子] 抢救临时日志重命名失败，已清理");
+  }
 }
 
 }  // namespace
@@ -670,14 +1118,13 @@ void blackboxStorageInit() {
     if (!FFat.exists(kLogDir)) {
       FFat.mkdir(kLogDir);
     }
-    if (FFat.exists(kTmpLogPath)) {
-      FFat.remove(kTmpLogPath);
-    }
     auto files = scanSortedFlashFiles();
     if (!files.empty()) {
       g_nextRunId = files.back().runId + 1;
     }
+    recoverInterruptedTmpFile();
     enforceFlashQuotaForIncoming(0);
+    files = scanSortedFlashFiles();
     Serial.printf("[黑匣子] 存储就绪: %s=%lu 帧, FFat 总=%lu KB / 余=%lu KB, 历史=%u 文件\n",
                   g_usingPsram ? "PSRAM" : "DRAM",
                   (unsigned long)g_ringCapacity,
@@ -724,6 +1171,18 @@ void blackboxHttpStart() {
   }
 }
 
+void blackboxSerialStart() {
+  if (g_serialTask == nullptr) {
+    xTaskCreatePinnedToCore(blackboxSerialTask, "BlackboxSerial", 8192,
+                            nullptr, 1, &g_serialTask, 0);
+    Serial.println("[黑匣子] USB 串口导出服务已就绪 (BBX PING/STATUS/LIVE/GET/EVENTS/FLUSH/CLEAR/DELETE)");
+  }
+}
+
+bool blackboxIsSerialExporting() {
+  return g_serialExportBusy;
+}
+
 void blackboxRecordFromCtrl(const BlackboxRecord& rec) {
   portENTER_CRITICAL(&g_bbMux);
   g_ring.push(rec);
@@ -747,6 +1206,8 @@ void blackboxNotifyAutoFlush() {
 #else
 void blackboxStorageInit() {}
 void blackboxHttpStart() {}
+void blackboxSerialStart() {}
+bool blackboxIsSerialExporting() { return false; }
 void blackboxRecordFromCtrl(const BlackboxRecord& rec) { (void)rec; }
 void blackboxLogEvent(uint32_t tsMs, const char* tag, const char* msg) {
   (void)tsMs; (void)tag; (void)msg;

@@ -82,6 +82,10 @@ static bool initUdpSocket(uint16_t port) {
 }
 
 void setup() {
+#if ARDUINO_USB_CDC_ON_BOOT && ARDUINO_USB_MODE
+  Serial.setRxBufferSize(512);
+  Serial.setTxBufferSize(2048);
+#endif
   Serial.begin(SERIAL_BAUD);
   delay(250);
   Serial.println("\n=== ESP32-S3-N16R8 4WD 麦轮全向闭环安全固件 v2.1 启动 ===");
@@ -102,6 +106,7 @@ void setup() {
   batteryInit();
   blackboxStorageInit();
   motorInit();
+  blackboxSerialStart();
 
   WiFi.mode(WIFI_AP);
   IPAddress apIp(AP_IP_ADDR);

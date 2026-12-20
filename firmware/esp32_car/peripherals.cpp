@@ -9,6 +9,9 @@ static bool lastBuzzerOn = false;
 
 static portMUX_TYPE g_vbatMux = portMUX_INITIALIZER_UNLOCKED;
 static float g_filteredVbat = 0.0f;
+static portMUX_TYPE g_pipMux = portMUX_INITIALIZER_UNLOCKED;
+static bool g_pipActive = false;
+static uint32_t g_pipUntilMs = 0;
 
 static void writeRgbIfChanged(uint8_t r, uint8_t g, uint8_t b) {
 #if PIN_ONBOARD_RGB >= 0
@@ -75,6 +78,13 @@ void buzzerInit() {
 #endif
 }
 
+void buzzerNotifyShortPip(uint16_t durationMs) {
+  portENTER_CRITICAL(&g_pipMux);
+  g_pipUntilMs = millis() + durationMs;
+  g_pipActive = true;
+  portEXIT_CRITICAL(&g_pipMux);
+}
+
 void peripheralsUpdateSafetyAlert(SafetyAlertLevel level, uint32_t tick50Hz) {
   switch (level) {
     case ALERT_STALL_FAULT: {
@@ -119,10 +129,21 @@ void peripheralsUpdateSafetyAlert(SafetyAlertLevel level, uint32_t tick50Hz) {
       break;
     }
     case ALERT_NONE:
-    default:
-      writeBuzzerIfChanged(false);
+    default: {
+      bool pipOn = false;
+      portENTER_CRITICAL(&g_pipMux);
+      if (g_pipActive) {
+        if ((int32_t)(g_pipUntilMs - millis()) > 0) {
+          pipOn = true;
+        } else {
+          g_pipActive = false;
+        }
+      }
+      portEXIT_CRITICAL(&g_pipMux);
+      writeBuzzerIfChanged(pipOn);
       applyNormalHeadlight();
       break;
+    }
   }
 }
 

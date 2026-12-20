@@ -34,6 +34,7 @@ void motorRequestFaultReset();
 
 bool motorIsMoving();
 bool motorIsArmed();
+bool motorIsStationary();
 MotorFault motorGetFault();
 const char* motorFaultToString(MotorFault fault);
 void motorGetTelemetry(MotorTelemetry& out);
