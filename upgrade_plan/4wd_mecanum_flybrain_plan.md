@@ -1,5 +1,8 @@
 # ESP32-S3 4WD 520 麦克纳姆轮 + 果蝇类脑自动驾驶系统升级方案书（SOA 安全增强版）
 
+> [!NOTE]
+> **归档说明**：项目主升级路线已正式演进为「三层大脑终极架构（云端大脑 + 中脑 `RDK X5` + `ESP32-S3` 小脑）」，详见 [three_tier_brain_plan.md](three_tier_brain_plan.md)。本文件保留作为早期果蝇连接组轻量 SNN 方案思路的归档参考。
+
 > **安全审计声明**：本方案已严格通过 `embedded-hardware-soa` 硬件安全门禁审核，完成跨代迁移反锚定筛查、四维极限电气工作区（Worst-Case SOA）量化验算及 ESP32-S3-N16R8 引脚禁区核查。
 
 ---
